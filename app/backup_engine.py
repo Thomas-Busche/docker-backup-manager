@@ -460,8 +460,15 @@ def _backup_container(container_id_or_name: str, dest_root: Path = BACKUPS_DIR,
             )
             restic_lock = restic_engine.repo_lock(restic_repo_url)
             if not restic_lock.acquire(blocking=False):
-                _log("Warte auf laufende Bereinigung dieses Restic-Repos …")
-                restic_lock.acquire()
+                _log("Warte auf laufende Bereinigung dieses Restic-Repos "
+                     "(Löschen einer älteren Sicherung läuft im Hintergrund) …")
+                waited = 0
+                # Poll instead of blocking forever, so the job stays cancellable
+                while not restic_lock.acquire(timeout=5):
+                    _check_cancel(should_cancel, "waiting for restic repo cleanup")
+                    waited += 5
+                    if waited % 300 == 0:
+                        _log(f"Warte weiter auf die Bereinigung … ({waited // 60} Min)")
             restic_locked = True
             _log(f"Restic-Repo prüfen: {restic_repo_url}")
             restic_engine.init_repo_if_needed(restic_repo_url, restic_env, restic_password,
