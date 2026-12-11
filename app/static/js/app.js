@@ -871,6 +871,15 @@ async function backupsPage() {
     const totalSize = isLandscape
       ? versions.reduce((s, v) => s + (v.member_added_bytes ?? (v.member_size_bytes || v.size_bytes || 0)), 0)
       : versions.reduce((s, v) => s + (v.added_bytes ?? (v.size_bytes || 0)), 0);
+    // Restic: every version is a complete state, the sum above only counts the
+    // newly written blocks. Show the protected size next to it, otherwise
+    // "457 GB" versions add up to a confusing "7.1 GB" group.
+    const hasAdded = versions.some((v) => (isLandscape ? v.member_added_bytes : v.added_bytes) != null);
+    const protectedSize = Math.max(0, ...versions.map((v) =>
+      isLandscape ? (v.member_size_bytes || v.size_bytes || 0) : (v.size_bytes || 0)));
+    const sizeLabel = hasAdded
+      ? `<span title="Größe eines vollständigen Stands · Summe der Daten, die die Versionen neu ins Restic-Repository geschrieben haben (bereits vorhandene Datenblöcke werden wiederverwendet)">${fmtBytes(protectedSize)} gesichert · ${fmtBytes(totalSize)} neu geschrieben</span>`
+      : fmtBytes(totalSize);
     const icon = isLandscape ? "🗺️" : "📦";
 
     // Collect all target IDs used across versions of this group for the header
@@ -887,7 +896,7 @@ async function backupsPage() {
           <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
             <span>${icon}</span>
             <strong>${escHtml(name)}</strong>
-            <span class="muted">(${versions.length} Version${versions.length === 1 ? "" : "en"}, ${fmtBytes(totalSize)})</span>
+            <span class="muted">(${versions.length} Version${versions.length === 1 ? "" : "en"}, ${sizeLabel})</span>
             <span style="margin-left:4px;">${headerBadges}</span>
           </div>
           <div style="display:flex; align-items:center; gap:10px;">
@@ -1237,7 +1246,7 @@ function openChainModal(name, groups) {
     const nodes = c.items.map((v) => nodeHtml(v, (v.backup_level === "incremental") ? ++incIdx : 0)).join('<div class="chain-arrow">→</div>');
     const synthHint = first.backup_level === "synthetic_full" ? '<div class="chain-merge">⇒ im Backup-Speicher aus der vorherigen Kette zusammengeführt</div>' : "";
     return `<div class="chain-row">
-      <div class="chain-row-head">${isChain ? `Kette ${ci + 1}` : isRestic ? "Restic-Repository (dedupliziert)" : "Einzelne Sicherung"} <span class="muted">(${c.items.length} Sicherung${c.items.length === 1 ? "" : "en"}, ${fmtBytes(c.items.reduce((s, v) => s + (v.added_bytes ?? (v.size_bytes || 0)), 0))}${isRestic ? " belegt" : ""})</span></div>
+      <div class="chain-row-head">${isChain ? `Kette ${ci + 1}` : isRestic ? "Restic-Repository (dedupliziert)" : "Einzelne Sicherung"} <span class="muted">(${c.items.length} Sicherung${c.items.length === 1 ? "" : "en"}, ${fmtBytes(c.items.reduce((s, v) => s + (v.added_bytes ?? (v.size_bytes || 0)), 0))}${isRestic ? " neu geschrieben" : ""})</span></div>
       ${isRestic ? '<div class="chain-merge">Jeder Restic-Snapshot ist ein vollständiger Stand und einzeln wiederherstellbar. Restic speichert dabei nur neue Datenblöcke - unveränderte Daten belegen keinen Platz erneut.</div>' : ""}
       ${synthHint}
       <div class="chain-flow">${nodes}</div>

@@ -521,6 +521,12 @@ def _backup_container(container_id_or_name: str, dest_root: Path = BACKUPS_DIR,
 
     def _cleanup_remote_partial() -> None:
         """Remove any data already uploaded to the remote target for this failed run."""
+        if use_restic and restic_repo_url and not restic_snapshot_ids:
+            # Without a snapshot to forget there is no prune: restic keeps the
+            # blocks an aborted run already uploaded, and the next run reuses
+            # them, so its "neu" is far below its size. Say so in the log.
+            _log("Hinweis: bereits hochgeladene Datenblöcke bleiben im Restic-Repository "
+                 "und werden beim nächsten Lauf wiederverwendet (dessen \"neu\" fällt dann klein aus)")
         if use_restic and restic_snapshot_ids and restic_repo_url and restic_password:
             # Forget each partial snapshot so the restic repo doesn't accumulate orphaned data.
             for sid in restic_snapshot_ids.values():
