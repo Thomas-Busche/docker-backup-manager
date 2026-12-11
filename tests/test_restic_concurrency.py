@@ -124,3 +124,34 @@ def test_missing_repo_is_detected_on_old_and_new_restic():
     assert _repo_missing(10, "")
     assert not _repo_missing(1, "Fatal: unable to open repository: connection refused")
     assert not _repo_missing(12, "Fatal: wrong password or no key found")
+
+
+def test_forget_on_a_repo_deleted_by_hand_says_so(tmp_path):
+    with pytest.raises(restic_engine.RepoMissing):
+        restic_engine.forget_snapshots(str(tmp_path / "gone"), {}, "pw", ["abcd1234"])
+
+
+def test_forget_several_snapshots_in_one_call(tmp_path):
+    repo = str(tmp_path / "repo")
+    restic_engine.init_repo_if_needed(repo, {}, "pw")
+    for i in range(2):
+        restic_engine.backup_volume_from_stream(_chunks(2), repo, {}, "pw", f"c/vol{i}")
+    ids = [s["id"] for s in json.loads(restic_engine.subprocess.run(
+        ["restic", "-r", repo, "snapshots", "--json"], capture_output=True,
+        env={**os.environ, "RESTIC_PASSWORD": "pw"}).stdout)]
+    restic_engine.forget_snapshots(repo, {}, "pw", ids, prune=False)
+    assert restic_engine.snapshot_count(repo, {}, "pw") == 0
+
+
+def test_bulk_delete_skips_prune_when_the_repo_is_purged_afterwards():
+    from app.routers.backups import _skip_prune_before_purge
+    stream = {"id": 1}
+    tasks = [
+        {"name": "immich", "backup_type": "container", "stream": stream, "is_last": False},
+        {"name": "redis", "backup_type": "container", "stream": stream, "is_last": False},
+        {"name": "immich", "backup_type": "container", "stream": stream, "is_last": True},
+    ]
+    _skip_prune_before_purge(tasks)
+    assert tasks[0].get("prune") is False
+    assert "prune" not in tasks[1]  # redis repo stays -> normal prune
+    assert "prune" not in tasks[2]  # last one: no prune because is_last

@@ -258,6 +258,22 @@ def _snapshot_remote_task(record: BackupRecord, db: Session, exclude_id: int = N
     }
 
 
+def _skip_prune_before_purge(tasks: list[dict]) -> list[dict]:
+    """Within one delete request, a container's repo that a later task deletes
+    completely needs no prune before that (it would only hold the repo lock)."""
+    purged = set()
+    for task in reversed(tasks):
+        stream = task.get("stream")
+        if not stream or task.get("backup_type") != "container":
+            continue
+        key = (task["name"], stream.get("id"))
+        if key in purged:
+            task["prune"] = False
+        if task.get("is_last"):
+            purged.add(key)
+    return tasks
+
+
 def _run_remote_cleanup(task: dict) -> list[str]:
     """Führt die Remote-Bereinigung für ein vorbereitetes Task-Dict durch.
     Kein DB-Zugriff, kein Lesen von meta.json — sicher im Hintergrund-Thread."""
@@ -303,20 +319,18 @@ def _run_remote_cleanup(task: dict) -> list[str]:
                         t["type"], target_config, task["name"]
                     )
                     try:
-                        for key, sid in snapshot_ids.items():
-                            try:
-                                restic_engine.forget_snapshot(repo_url, env, password, sid)
-                                _bg_logger.info("Snapshot %s vergessen (%s/%s)", sid[:8], task["name"], key)
-                            except Exception as exc:
-                                msg = str(exc)
-                                if "does not exist" in msg and "config" in msg:
-                                    # Restic repo already gone — nothing to forget, skip silently
-                                    _bg_logger.info(
-                                        "Snapshot %s übersprungen — Restic-Repo existiert nicht mehr (%s/%s)",
-                                        sid[:8], task["name"], key,
-                                    )
-                                else:
-                                    _bg_logger.warning("forget_snapshot %s fehlgeschlagen: %s", sid[:8], exc)
+                        # No prune when the whole repo is deleted right after: a
+                        # prune of a large repo takes long and blocks new backups
+                        prune = task.get("prune", not task["is_last"])
+                        restic_engine.forget_snapshots(repo_url, env, password, list(snapshot_ids.values()),
+                                                       prune=prune)
+                        _bg_logger.info("Snapshots vergessen%s: %s (%s)", "" if prune else " (ohne prune)",
+                                        ", ".join(s[:8] for s in snapshot_ids.values()), task["name"])
+                    except restic_engine.RepoMissing:
+                        _bg_logger.info("Restic-Repo für '%s' existiert nicht mehr — nichts zu vergessen",
+                                        task["name"])
+                    except Exception as exc:
+                        _bg_logger.warning("restic forget für '%s' fehlgeschlagen: %s", task["name"], exc)
                     finally:
                         if smb_conf_path:
                             try:
@@ -448,6 +462,8 @@ def delete_backups_bulk(payload: BulkDeletePayload, db: Session = Depends(get_db
 
     db.commit()
 
+    _skip_prune_before_purge(all_tasks)
+
     def _bg():
         for task in all_tasks:
             for e in _run_remote_cleanup(task):
@@ -519,6 +535,8 @@ def delete_backup(backup_id: int, with_dependents: bool = False, db: Session = D
     db.commit()
 
     # 3. Remote cleanup in background thread — UI gets immediate response
+    _skip_prune_before_purge(all_tasks)
+
     def _bg():
         for task in all_tasks:
             errs = _run_remote_cleanup(task)

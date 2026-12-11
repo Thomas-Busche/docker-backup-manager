@@ -674,9 +674,24 @@ def _repo_is_empty(repo_url: str, env: dict, password: str) -> bool:
 
 def forget_snapshot(repo_url: str, env: dict, password: str, snapshot_id: str) -> None:
     """Löscht einen Restic-Snapshot und bereinigt nicht mehr referenzierte Daten."""
+    forget_snapshots(repo_url, env, password, [snapshot_id])
+
+
+def forget_snapshots(repo_url: str, env: dict, password: str, snapshot_ids: list[str],
+                     prune: bool = True) -> None:
+    """Forgets several snapshots in ONE restic call. A prune on a large repo
+    over SMB takes a long time and holds the repo lock (a backup of the same
+    container waits for it), so it runs once per deleted backup instead of
+    once per volume. prune=False when the whole repo is deleted right after."""
+    ids = [s for s in snapshot_ids if s]
+    if not ids:
+        return
+    args = [RESTIC_BIN, "-r", repo_url, "forget", "--retry-lock", RETRY_LOCK]
+    if prune:
+        args.append("--prune")
     with repo_lock(repo_url):
         result = subprocess.run(
-            [RESTIC_BIN, "-r", repo_url, "forget", "--retry-lock", RETRY_LOCK, "--prune", snapshot_id],
+            args + ids,
             capture_output=True,
             env=_full_env(env, password),
             # prune rewrites pack files - on a large repo over a WAN link this
@@ -684,9 +699,14 @@ def forget_snapshot(repo_url: str, env: dict, password: str, snapshot_id: str) -
             timeout=3 * 3600,
         )
     if result.returncode != 0:
-        raise RuntimeError(
-            f"restic forget fehlgeschlagen: {result.stderr.decode(errors='replace').strip()}"
-        )
+        stderr = result.stderr.decode(errors="replace").strip()
+        if _repo_missing(result.returncode, stderr):
+            raise RepoMissing(f"Restic-Repo existiert nicht mehr: {repo_url}")
+        raise RuntimeError(f"restic forget fehlgeschlagen: {stderr}")
+
+
+class RepoMissing(RuntimeError):
+    """The repo folder is gone (deleted by hand on the target) - nothing to forget."""
 
 
 def dump_snapshot_to_file(
@@ -807,15 +827,14 @@ def maybe_forget_restic(backup_path: Path, stream_target: Optional[tuple]) -> No
     password = get_password()
     _, env, smb_conf_path = repo_url_and_env(target_type, target_config, container_name)
     try:
-        for key, snapshot_id in snapshot_ids.items():
-            try:
-                forget_snapshot(repo_url, env, password, snapshot_id)
-                logger.info("Restic-Snapshot %s vergessen (%s)", snapshot_id[:8], key)
-            except Exception as exc:
-                logger.warning(
-                    "Restic forget fehlgeschlagen (snapshot=%s, key=%s): %s",
-                    snapshot_id[:8], key, exc,
-                )
+        try:
+            forget_snapshots(repo_url, env, password, list(snapshot_ids.values()))
+            logger.info("Restic-Snapshots vergessen: %s", ", ".join(snapshot_ids))
+        except RepoMissing:
+            logger.info("Restic-Repo existiert nicht mehr, nichts zu vergessen: %s", repo_url)
+            return
+        except Exception as exc:
+            logger.warning("Restic forget fehlgeschlagen (%s): %s", ", ".join(snapshot_ids), exc)
         # Prüfen ob Repo nun leer ist — wenn ja, Ordner komplett löschen
         try:
             if _repo_is_empty(repo_url, env, password):

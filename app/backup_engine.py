@@ -460,8 +460,15 @@ def _backup_container(container_id_or_name: str, dest_root: Path = BACKUPS_DIR,
             )
             restic_lock = restic_engine.repo_lock(restic_repo_url)
             if not restic_lock.acquire(blocking=False):
-                _log("Warte auf laufende Bereinigung dieses Restic-Repos …")
-                restic_lock.acquire()
+                _log("Warte auf laufende Bereinigung dieses Restic-Repos "
+                     "(Löschen einer älteren Sicherung läuft im Hintergrund) …")
+                waited = 0
+                # Poll instead of blocking forever, so the job stays cancellable
+                while not restic_lock.acquire(timeout=5):
+                    _check_cancel(should_cancel, "waiting for restic repo cleanup")
+                    waited += 5
+                    if waited % 300 == 0:
+                        _log(f"Warte weiter auf die Bereinigung … ({waited // 60} Min)")
             restic_locked = True
             _log(f"Restic-Repo prüfen: {restic_repo_url}")
             restic_engine.init_repo_if_needed(restic_repo_url, restic_env, restic_password,
@@ -521,6 +528,12 @@ def _backup_container(container_id_or_name: str, dest_root: Path = BACKUPS_DIR,
 
     def _cleanup_remote_partial() -> None:
         """Remove any data already uploaded to the remote target for this failed run."""
+        if use_restic and restic_repo_url and not restic_snapshot_ids:
+            # Without a snapshot to forget there is no prune: restic keeps the
+            # blocks an aborted run already uploaded, and the next run reuses
+            # them, so its "neu" is far below its size. Say so in the log.
+            _log("Hinweis: bereits hochgeladene Datenblöcke bleiben im Restic-Repository "
+                 "und werden beim nächsten Lauf wiederverwendet (dessen \"neu\" fällt dann klein aus)")
         if use_restic and restic_snapshot_ids and restic_repo_url and restic_password:
             # Forget each partial snapshot so the restic repo doesn't accumulate orphaned data.
             for sid in restic_snapshot_ids.values():
