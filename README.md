@@ -4,6 +4,8 @@
 
 > **Version 1.5.1** — webbasiertes Backup- und Restore-Tool für Docker-Container
 
+> **Auf buschehome.de:** [Installation Schritt für Schritt](https://www.buschehome.de/docker-backup-manager-installieren-anleitung/) · [Warum ich den Backup Manager gebaut habe](https://www.buschehome.de/mein-backup-manager-mit-claude-code-gebaut/)
+
 Ein selbst gehostetes Web-Interface zum Sichern und Wiederherstellen von Docker-Containern — einzeln oder als komplette Gruppe (Landscape). Backups lassen sich lokal, auf SMB-Freigaben (NAS), S3-kompatiblen Diensten, per SFTP, WebDAV oder FTP, in Azure, Google Drive, OneDrive, Dropbox und vielen weiteren Cloud-Zielen speichern. Die gesamte Konfiguration erfolgt im Browser, kein Kommandozeilen-Wissen nötig.
 
 Das Tool spricht ausschließlich mit der **Docker Engine API** (über den Docker-Socket), nie mit der `docker`-CLI. Es läuft dadurch identisch auf Docker Desktop, Synology Container Manager, QNAP Container Station, UGREEN Docker-App oder purem Docker Engine auf Linux.
