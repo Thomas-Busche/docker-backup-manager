@@ -1030,7 +1030,7 @@ def _run_export_job(job_id: str, items: list, landscape: Optional[dict], label: 
         export_import.build_export(
             items, out, landscape=landscape, on_log=lambda m: job_tracker.add_log(job_id, m),
             on_progress=lambda step, name, total: job_tracker.update_progress(job_id, step, name, total),
-            should_cancel=_export_cancelled(job_id))
+            should_cancel=_export_cancelled(job_id), on_bytes=lambda n: job_tracker.update_bytes(job_id, n))
         (export_import.exports_dir() / f"{job_id}.name").write_text(filename)
         job = job_tracker.get_job(job_id)
         if job:
@@ -1074,7 +1074,8 @@ def _run_direct_export(job_id: str, pipe, items: list, landscape: Optional[dict]
         export_import.write_export(
             items, pipe, landscape=landscape, on_log=lambda m: job_tracker.add_log(job_id, m),
             on_progress=lambda step, name, total: job_tracker.update_progress(job_id, step, name, total),
-            should_cancel=lambda: cancelled() or pipe.aborted)
+            should_cancel=lambda: cancelled() or pipe.aborted,
+            on_bytes=lambda n: job_tracker.update_bytes(job_id, n))
         pipe.finish()
         job_tracker.finish_job(job_id, True)
         event_log.log_event("backup", f"Download {label} abgeschlossen ({pipe.bytes_written} Bytes)")

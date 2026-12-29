@@ -45,7 +45,7 @@ from app.config import BACKUPS_DIR
 logger = logging.getLogger("dbm.export")
 
 FORMAT = "dbm-export"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2  # 2: large files may be split into parts ("split" in the manifest)
 MANIFEST = "dbm-export.json"
 EXPORTS_DIR_NAME = ".exports"
 EXPORT_TTL_SECONDS = 24 * 3600
@@ -152,19 +152,43 @@ class _TarSink:
     are already encrypted at rest with the same key are passed through as
     they are."""
 
-    def __init__(self, tar: tarfile.TarFile, work: Path, should_cancel: Callable[[], bool]):
+    def __init__(self, tar: tarfile.TarFile, work: Path, should_cancel: Callable[[], bool],
+                 on_bytes: Optional[Callable[[int], None]] = None):
+        """on_bytes(n): progress - n more bytes of backup data processed."""
+        self.on_bytes = on_bytes or (lambda n: None)
         self.tar = tar
         self.work = work
         self.should_cancel = should_cancel
         self.encrypt = encryption.is_enabled()
         self.files: dict[str, int] = {}
+        self.split: dict[str, int] = {}  # arcname -> number of parts
 
     def check(self) -> None:
         if self.should_cancel():
             raise ExportCancelled("Vom Nutzer abgebrochen")
 
+    def add_stream(self, arcname: str, produce: Callable) -> None:
+        """produce(out) writes the content of arcname into out piece by
+        piece. Large content goes into the export as consecutive parts
+        (arcname.part00001, ...) of PART_SIZE, each one added and deleted as
+        soon as it is full - so the download keeps moving and at most one
+        part is ever on disk. Small content stays a single file."""
+        out = _PartWriter(self, arcname)
+        try:
+            produce(out)
+            out.finish()
+        finally:
+            out.discard()
+
     def add(self, arcname: str, path: Path, temp: bool = False, already_encrypted: bool = False) -> None:
         path = Path(path)
+        if self.encrypt and not already_encrypted and not temp and path.stat().st_size > PART_SIZE:
+            # big plaintext file that has to be encrypted: in parts, instead of a full encrypted copy
+            def produce(out):
+                with open(path, "rb") as f:
+                    shutil.copyfileobj(f, out, 1024 * 1024)
+            self.add_stream(arcname, produce)
+            return
         try:
             self.check()
             if self.encrypt and not already_encrypted:
@@ -176,6 +200,8 @@ class _TarSink:
                     enc.unlink(missing_ok=True)
             else:
                 self._add(arcname, path)
+            if not path.name.startswith(".dbm-part-"):  # parts were counted while being written
+                self.on_bytes(path.stat().st_size if path.exists() else 0)
         finally:
             if temp:
                 path.unlink(missing_ok=True)
@@ -186,7 +212,8 @@ class _TarSink:
         self.add(arcname, tmp, temp=True)
 
     def has(self, arcname: str) -> bool:
-        return arcname in self.files or arcname + encryption.ENCRYPTED_SUFFIX in self.files
+        return (arcname in self.files or arcname + encryption.ENCRYPTED_SUFFIX in self.files
+                or arcname in self.split)
 
     def _add(self, arcname: str, path: Path) -> None:
         info = self.tar.gettarinfo(str(path), arcname=arcname)
@@ -198,18 +225,88 @@ class _TarSink:
         self.files[arcname] = info.size
 
 
+# Size of the parts large volumes/images are split into inside an export
+# (only on the way: the import joins them again).
+PART_SIZE = 64 * 1024 * 1024
+PART_SUFFIX = ".part"
+
+
+def _part_name(arcname: str, n: int) -> str:
+    return f"{arcname}{PART_SUFFIX}{n:05d}"
+
+
+class _PartWriter:
+    """write() target for _TarSink.add_stream (see there). A full part is
+    only handed on once more data arrives, so content that fits into one
+    part keeps its plain name."""
+
+    def __init__(self, sink: "_TarSink", arcname: str):
+        self.sink = sink
+        self.arcname = arcname
+        self.parts = 0
+        self._new()
+
+    def _new(self) -> None:
+        self.path = self.sink.work / f".dbm-part-{os.urandom(6).hex()}"
+        self.f = open(self.path, "wb")
+        self.size = 0
+
+    def _rotate(self) -> None:
+        self.f.close()
+        self.parts += 1
+        self.sink.add(_part_name(self.arcname, self.parts), self.path, temp=True)
+        self._new()
+
+    def write(self, data) -> int:
+        self.sink.check()
+        view = memoryview(data).cast("B")
+        n = len(view)
+        while len(view):
+            if self.size >= PART_SIZE:
+                self._rotate()
+            take = min(len(view), PART_SIZE - self.size)
+            self.f.write(view[:take])
+            self.size += take
+            view = view[take:]
+        self.sink.on_bytes(n)
+        return n
+
+    def flush(self) -> None:
+        pass
+
+    def finish(self) -> None:
+        self.f.close()
+        if self.parts == 0:
+            self.sink.add(self.arcname, self.path, temp=True)
+        else:
+            self.parts += 1
+            self.sink.add(_part_name(self.arcname, self.parts), self.path, temp=True)
+            self.sink.split[self.arcname] = self.parts
+
+    def discard(self) -> None:
+        try:
+            self.f.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self.path.unlink(missing_ok=True)
+
+
 class _CancellableWriter:
     """File object for tarfile that checks should_cancel on every write, so
     a cancel also stops in the middle of a multi-GB image.tar."""
 
-    def __init__(self, f, should_cancel: Callable[[], bool]):
+    def __init__(self, f, should_cancel: Callable[[], bool], on_bytes: Optional[Callable[[int], None]] = None):
         self._f = f
         self._should_cancel = should_cancel
+        self._on_bytes = on_bytes
 
     def write(self, data) -> int:
         if self._should_cancel():
             raise ExportCancelled("Vom Nutzer abgebrochen")
-        return self._f.write(data)
+        n = self._f.write(data)
+        if self._on_bytes:
+            self._on_bytes(len(data))
+        return n
 
     def flush(self) -> None:
         self._f.flush()
@@ -217,7 +314,8 @@ class _CancellableWriter:
 
 def _export_streamed(sink: _TarSink, src: Path, key: str, meta: dict, stream_target, work: Path, _log) -> None:
     """Folder whose data lives on the streaming target (restic repo or plain
-    stream): every volume/bind/image is fetched into work, added, deleted."""
+    stream): every volume/bind/image is read from there and goes straight
+    into the export in parts - never as a whole local copy."""
     for rel in ("container.json", "networks.json"):
         if chain.file_exists(src, rel):
             with chain.plain_file(src, rel) as p:
@@ -226,48 +324,54 @@ def _export_streamed(sink: _TarSink, src: Path, key: str, meta: dict, stream_tar
         raise RuntimeError("Die Daten dieser Sicherung liegen auf einem Speicherziel, das nicht mehr verfügbar ist")
     target_type, config_json, _tid = stream_target
     binds = meta.get("bind_mounts") or []
-    tmp = work / f".dbm-part-{os.urandom(6).hex()}"
     if meta.get("backup_engine") == "restic":
         repo_url, env, conf = restic_engine.repo_url_and_env(
             target_type, json.loads(config_json or "{}"), meta.get("container_name") or src.parent.name)
         password = meta.get("restic_password") or restic_engine.get_password()
         snaps = meta.get("restic_snapshot_ids") or {}
+
+        def dump(snapshot_id: str, gzip_level: Optional[int]):
+            def produce(out):
+                try:
+                    restic_engine.dump_snapshot(repo_url, env, password, snapshot_id, out, gzip_level,
+                                                should_cancel=sink.should_cancel)
+                except restic_engine.DumpCancelled as exc:
+                    raise ExportCancelled(str(exc)) from exc
+            return produce
+
         try:
             for vol in meta.get("volumes", []):
                 sink.check()
                 _log(f"Restic: Volume {vol}")
-                restic_engine.dump_snapshot_to_file(repo_url, env, password, snaps[vol], tmp, gzip_level=6)
-                sink.add(f"{key}/volumes/{_sanitize(vol)}.tar.gz", tmp, temp=True)
+                sink.add_stream(f"{key}/volumes/{_sanitize(vol)}.tar.gz", dump(snaps[vol], 6))
             for bind in binds:
                 sink.check()
                 _log(f"Restic: Bind-Mount {bind['destination']}")
-                restic_engine.dump_snapshot_to_file(repo_url, env, password,
-                                                    snaps[f"bind_{_sanitize(bind['destination'])}"], tmp,
-                                                    gzip_level=6)
-                sink.add(f"{key}/binds/{bind['filename']}", tmp, temp=True)
+                sink.add_stream(f"{key}/binds/{bind['filename']}",
+                                dump(snaps[f"bind_{_sanitize(bind['destination'])}"], 6))
             if snaps.get("__image__"):
                 sink.check()
                 _log("Restic: Image")
-                restic_engine.dump_snapshot_to_file(repo_url, env, password, snaps["__image__"], tmp)
-                sink.add(f"{key}/image.tar", tmp, temp=True)
+                sink.add_stream(f"{key}/image.tar", dump(snaps["__image__"], None))
         finally:
-            tmp.unlink(missing_ok=True)
             if conf:
                 restic_engine.rclone_backends.discard_conf(conf)
     else:
-        try:
-            for vol in meta.get("volumes", []):
-                sink.check()
-                name = f"{_sanitize(vol)}.tar.gz"
-                _log(f"Lade Volume {vol}")
-                storage_sync.download_from_target(target_type, config_json, f"{key}/volumes/{name}", tmp)
-                sink.add(f"{key}/volumes/{name}", tmp, temp=True)
-            for bind in binds:
-                sink.check()
-                storage_sync.download_from_target(target_type, config_json, f"{key}/binds/{bind['filename']}", tmp)
-                sink.add(f"{key}/binds/{bind['filename']}", tmp, temp=True)
-        finally:
-            tmp.unlink(missing_ok=True)
+        def fetch(rel: str):
+            def produce(out):
+                with storage_sync.open_from_target(target_type, config_json, f"{key}/{rel}") as f:
+                    shutil.copyfileobj(f, out, 1024 * 1024)
+            return produce
+
+        for vol in meta.get("volumes", []):
+            sink.check()
+            name = f"{_sanitize(vol)}.tar.gz"
+            _log(f"Lade Volume {vol}")
+            sink.add_stream(f"{key}/volumes/{name}", fetch(f"volumes/{name}"))
+        for bind in binds:
+            sink.check()
+            _log(f"Lade Bind-Mount {bind['destination']}")
+            sink.add_stream(f"{key}/binds/{bind['filename']}", fetch(f"binds/{bind['filename']}"))
     if not sink.has(f"{key}/image.tar"):
         if chain.file_exists(src, "image.tar"):
             with chain.plain_file(src, "image.tar") as p:
@@ -275,11 +379,8 @@ def _export_streamed(sink: _TarSink, src: Path, key: str, meta: dict, stream_tar
         else:
             sink.check()
             _log("Lade Image")
-            try:
-                storage_sync.download_from_target(target_type, config_json, f"{key}/image.tar", tmp)
-                sink.add(f"{key}/image.tar", tmp, temp=True)
-            finally:
-                tmp.unlink(missing_ok=True)
+            with storage_sync.open_from_target(target_type, config_json, f"{key}/image.tar") as f:
+                sink.add_stream(f"{key}/image.tar", lambda out: shutil.copyfileobj(f, out, 1024 * 1024))
 
 
 def _skip_in_export(rel: str) -> bool:
@@ -315,7 +416,10 @@ def _export_container(sink: _TarSink, backup_dir: Path, work: Path, stream_targe
         for rel, p in chain.iter_point_files(backup_dir, work, fetch_missing=fetch_missing, on_log=on_log,
                                              should_cancel=should_cancel, resolver_root=BACKUPS_DIR,
                                              fetch_root=fetched_root):
-            sink.add(f"{key}/{rel}", p)
+            if isinstance(p, chain.MountWriter):
+                sink.add_stream(f"{key}/{rel}", p.write_to)
+            else:
+                sink.add(f"{key}/{rel}", p)
     elif meta.get("streamed_target_id") is not None:
         _export_streamed(sink, backup_dir, key, meta, stream_target, work, _log)
     else:
@@ -339,7 +443,8 @@ def _export_container(sink: _TarSink, backup_dir: Path, work: Path, stream_targe
 
 def write_export(items: list[dict], fileobj, landscape: Optional[dict] = None, on_log: Log = None,
                  on_progress: Optional[Callable[[int, str, int], None]] = None,
-                 should_cancel: Optional[Callable[[], bool]] = None) -> dict:
+                 should_cancel: Optional[Callable[[], bool]] = None,
+                 on_bytes: Optional[Callable[[int], None]] = None) -> dict:
     """Writes an export tar to fileobj (only write() is needed, so it can be
     a network stream). items: [{"record_path", "stream_target",
     "fetch_missing"}] - one per container backup. landscape: {"path", "name"}
@@ -354,7 +459,7 @@ def write_export(items: list[dict], fileobj, landscape: Optional[dict] = None, o
         work = Path(tmp)
         with tarfile.open(fileobj=_CancellableWriter(fileobj, should_cancel), mode="w|",
                           format=tarfile.PAX_FORMAT) as tar:
-            sink = _TarSink(tar, work, should_cancel)
+            sink = _TarSink(tar, work, should_cancel, on_bytes)
             members = []
             for i, item in enumerate(items, 1):
                 src = Path(item["record_path"])
@@ -388,6 +493,10 @@ def write_export(items: list[dict], fileobj, landscape: Optional[dict] = None, o
                 manifest["landscape"] = {"name": landscape["name"], "key": lkey,
                                          "created_at": lmeta.get("created_at")}
             manifest["files"] = dict(sink.files)
+            if sink.split:
+                manifest["split"] = dict(sink.split)
+            else:
+                manifest["version"] = 1  # readable by older versions of the app, too
             data = json.dumps(manifest, indent=2).encode()
             info = tarfile.TarInfo(MANIFEST)
             info.size = len(data)
@@ -399,14 +508,15 @@ def write_export(items: list[dict], fileobj, landscape: Optional[dict] = None, o
 
 def build_export(items: list[dict], out_file: Path, landscape: Optional[dict] = None,
                  on_log: Log = None, on_progress: Optional[Callable[[int, str, int], None]] = None,
-                 should_cancel: Optional[Callable[[], bool]] = None) -> dict:
+                 should_cancel: Optional[Callable[[], bool]] = None,
+                 on_bytes: Optional[Callable[[int], None]] = None) -> dict:
     """Writes the export into a file (the "prepare as a file" way). Nothing
     is left behind if it fails or is cancelled."""
     out_file.parent.mkdir(parents=True, exist_ok=True)
     partial = out_file.with_suffix(".partial")
     try:
         with open(partial, "wb") as f:
-            manifest = write_export(items, f, landscape, on_log, on_progress, should_cancel)
+            manifest = write_export(items, f, landscape, on_log, on_progress, should_cancel, on_bytes)
         partial.rename(out_file)
     except BaseException:
         partial.unlink(missing_ok=True)
@@ -528,6 +638,8 @@ def import_export(export_file: Path, db, on_log: Log = None,
             p = Path(tmp) / arc
             if not p.is_file() or p.stat().st_size != int(size):
                 raise RuntimeError(f"Exportdatei unvollständig oder beschädigt: {arc}")
+        for arc, n in (manifest.get("split") or {}).items():
+            _join_parts(Path(tmp), arc, int(n), roots)
         _step(2, "In den Katalog übernehmen", 0)
         for k in roots:
             dest = BACKUPS_DIR / k
@@ -557,6 +669,36 @@ def import_export(export_file: Path, db, on_log: Log = None,
         created.append(lr)
     db.commit()
     return created
+
+
+def _join_parts(root: Path, arcname: str, n: int, roots: set) -> None:
+    """Puts a file that was split into parts for the export back together
+    (encrypted parts: decrypted one by one, the whole file encrypted again,
+    as it is stored at rest)."""
+    if ".." in Path(arcname).parts or not any(arcname.startswith(r + "/") for r in roots):
+        raise RuntimeError(f"Ungültiger Eintrag in der Exportdatei: {arcname}")
+    plain = root / arcname
+    enc = encryption.ENCRYPTED_SUFFIX
+    was_encrypted = False
+    with open(plain, "wb") as out:
+        for i in range(1, n + 1):
+            part = root / _part_name(arcname, i)
+            if part.is_file():
+                with open(part, "rb") as f:
+                    shutil.copyfileobj(f, out, 1024 * 1024)
+            elif (part.parent / (part.name + enc)).is_file():
+                epart = part.parent / (part.name + enc)
+                encryption.decrypt_file(epart, part)
+                with open(part, "rb") as f:
+                    shutil.copyfileobj(f, out, 1024 * 1024)
+                part.unlink()
+                part = epart
+                was_encrypted = True
+            else:
+                raise RuntimeError(f"Exportdatei unvollständig: Teil {i} von {arcname} fehlt")
+            part.unlink()
+    if was_encrypted:
+        encryption.encrypt_file(plain)
 
 
 def _rewrite_member_links(ldir: Path, path_by_key: dict) -> None:
