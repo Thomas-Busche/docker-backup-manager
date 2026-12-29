@@ -79,6 +79,8 @@ def test_import_reports_progress_and_can_be_cancelled(tmp_path):
     init_db()
     name = f"prog-{uuid.uuid4().hex[:6]}"
     src = _fake_full(name)
+    # big enough that tarfile's fixed ~16 KB of format detection doesn't dominate
+    (src / "image.tar").write_bytes(os.urandom(200_000))
     out = tmp_path / "p.tar"
     export_import.build_export([{"record_path": str(src)}], out)
     shutil.rmtree(src.parent)

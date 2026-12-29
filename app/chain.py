@@ -40,6 +40,7 @@ import gzip
 import hashlib
 import json
 import logging
+import os
 import shutil
 import tarfile
 import tempfile
@@ -415,15 +416,21 @@ class ChainResolver:
     """Finds the backup directories a chain needs, fetching missing ones via
     fetch_missing(key, dest_dir) (e.g. download from a storage target)."""
 
-    def __init__(self, root: Path, fetch_missing: FetchMissing = None, on_log: LogCallback = None):
+    def __init__(self, root: Path, fetch_missing: FetchMissing = None, on_log: LogCallback = None,
+                 fetch_root: Optional[Path] = None):
+        """fetch_root: fetch missing members there (e.g. a temp folder that is
+        removed afterwards) instead of into root, so they don't stay around."""
         self.root = Path(root)
         self.fetch_missing = fetch_missing
         self.on_log = on_log
+        self.fetch_root = Path(fetch_root) if fetch_root is not None else None
 
     def dir(self, key: str) -> Path:
-        d = self.root / key
-        if (d / "meta.json").exists() or (d / ("meta.json" + encryption.ENCRYPTED_SUFFIX)).exists():
-            return d
+        candidates = [self.root / key] + ([self.fetch_root / key] if self.fetch_root is not None else [])
+        for d in candidates:
+            if (d / "meta.json").exists() or (d / ("meta.json" + encryption.ENCRYPTED_SUFFIX)).exists():
+                return d
+        d = candidates[-1]
         if self.fetch_missing is None:
             raise ChainError(f"Teil der Sicherungskette fehlt: {key}")
         if self.on_log:
@@ -790,6 +797,51 @@ def _verify_legacy(backup_dir: Path, meta: dict, report: dict) -> dict:
 # Restore: materialize a point in time as an ordinary full backup
 # ---------------------------------------------------------------------------
 
+def iter_point_files(backup_dir: Path, work_dir: Path, fetch_missing: FetchMissing = None,
+                     on_log: LogCallback = None, should_cancel: ShouldCancel = _never_cancel,
+                     only_mount: Optional[dict] = None, resolver_root: Optional[Path] = None,
+                     fetch_root: Optional[Path] = None) -> Iterator[tuple]:
+    """Yields (rel, path) for every file of the complete state of backup_dir
+    (any chain level) except meta.json, one file at a time, in plaintext:
+    container.json, networks.json, image.tar, volumes/*.tar.gz, binds/*.
+
+    A path is only valid until the next item is requested: files assembled
+    from the chain are written into work_dir and removed again afterwards
+    (the consumer may also move them away), so at most one of them exists at
+    a time. resolver_root: where the other chain members are (default: next
+    to backup_dir); fetch_root: see ChainResolver."""
+    backup_dir = Path(backup_dir)
+    meta = read_meta(backup_dir)
+    if not is_chain_meta(meta):
+        raise ChainError("Keine inkrementelle Sicherung")
+    resolver = ChainResolver(resolver_root or root_of(backup_dir), fetch_missing, on_log, fetch_root=fetch_root)
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    mounts = mount_entries(meta)
+    if only_mount:
+        mounts = [_mount_by_name(meta, only_mount["kind"], only_mount["name"])]
+    else:
+        for rel in ("container.json", "networks.json"):
+            if file_exists(backup_dir, rel):
+                with plain_file(backup_dir, rel) as p:
+                    yield rel, p
+        image_src = (meta.get("chain") or {}).get("image_src") or backup_key(backup_dir)
+        if on_log:
+            on_log(f"Image aus {image_src}")
+        with plain_file(resolver.dir(image_src) if image_src != backup_key(backup_dir) else backup_dir,
+                        "image.tar") as p:
+            yield "image.tar", p
+    for mount in mounts:
+        if on_log:
+            on_log(f"Stelle Zeitpunkt für {mount['kind']} {mount['name']} aus der Kette zusammen")
+        tmp = work_dir / f".dbm-part-{os.urandom(6).hex()}"
+        try:
+            write_synthesized_archive(backup_dir, mount, tmp, resolver, should_cancel=should_cancel)
+            yield mount["archive"], tmp
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
 def materialize(backup_dir: Path, dest_dir: Path, fetch_missing: FetchMissing = None,
                 on_log: LogCallback = None, should_cancel: ShouldCancel = _never_cancel,
                 only_mount: Optional[dict] = None) -> dict:
@@ -801,31 +853,16 @@ def materialize(backup_dir: Path, dest_dir: Path, fetch_missing: FetchMissing = 
     only_mount: {"kind", "name"} - only that one volume/bind (single-volume
     restore); container config and image are skipped then."""
     backup_dir = Path(backup_dir)
-    meta = read_meta(backup_dir)
-    if not is_chain_meta(meta):
-        raise ChainError("Keine inkrementelle Sicherung")
-    resolver = ChainResolver(root_of(backup_dir), fetch_missing, on_log)
+    dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    mounts = mount_entries(meta)
-    if only_mount:
-        mounts = [_mount_by_name(meta, only_mount["kind"], only_mount["name"])]
-    else:
-        for rel in ("container.json", "networks.json"):
-            if file_exists(backup_dir, rel):
-                with plain_file(backup_dir, rel) as p:
-                    shutil.copy2(p, dest_dir / rel)
-        image_src = (meta.get("chain") or {}).get("image_src") or backup_key(backup_dir)
-        if on_log:
-            on_log(f"Image aus {image_src}")
-        with plain_file(resolver.dir(image_src) if image_src != backup_key(backup_dir) else backup_dir,
-                        "image.tar") as p:
-            shutil.copy2(p, dest_dir / "image.tar")
-    for mount in mounts:
-        if on_log:
-            on_log(f"Stelle Zeitpunkt für {mount['kind']} {mount['name']} aus der Kette zusammen")
-        write_synthesized_archive(backup_dir, mount, dest_dir / mount["archive"], resolver,
-                                  should_cancel=should_cancel)
-    plain_meta = copy.deepcopy(meta)
+    for rel, p in iter_point_files(backup_dir, dest_dir, fetch_missing, on_log, should_cancel, only_mount):
+        target = dest_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if Path(p).parent == dest_dir and Path(p).name.startswith(".dbm-part-"):
+            os.replace(p, target)
+        else:
+            shutil.copy2(p, target)
+    plain_meta = copy.deepcopy(read_meta(backup_dir))
     plain_meta["materialized_from"] = backup_key(backup_dir)
     (dest_dir / "meta.json").write_text(json.dumps(plain_meta, indent=2))
     return plain_meta

@@ -60,9 +60,29 @@ def _cleanup_interrupted_backups() -> None:
     threading.Thread(target=_run, daemon=True, name="cleanup-interrupted").start()
 
 
+def _cleanup_temp_leftovers() -> None:
+    """Temp files of exports/imports/restores that were running when the app
+    stopped (e.g. a half-built "Komplett herunterladen" file). Listed now,
+    before anything new can start, removed in the background."""
+    import threading
+    from app import event_log, export_import
+
+    leftovers = export_import.find_startup_leftovers()
+    if not leftovers:
+        return
+
+    def _run():
+        n = export_import.remove_paths(leftovers)
+        if n:
+            event_log.log_event("backup", f"{n} temporäre Rest(e) von Export/Import/Wiederherstellung entfernt")
+
+    threading.Thread(target=_run, daemon=True, name="cleanup-temp").start()
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
+    _cleanup_temp_leftovers()
     _cleanup_interrupted_backups()
     scheduler.start()
     try:

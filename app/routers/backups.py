@@ -1016,20 +1016,31 @@ def _export_item(db: Session, record: BackupRecord) -> dict:
             "fetch_missing": fetcher_for_targets(targets)}
 
 
+def _export_cancelled(job_id: str):
+    return lambda: job_tracker.is_cancel_requested(job_id)
+
+
 def _run_export_job(job_id: str, items: list, landscape: Optional[dict], label: str, filename: str):
+    """The "prepare as a file" way: builds the export file, then the browser
+    downloads it (and it is removed after the download, or after 24 h)."""
     from app import export_import
     out = export_import.exports_dir() / f"{job_id}.tar"
     try:
         export_import.cleanup_old_exports()
         export_import.build_export(
             items, out, landscape=landscape, on_log=lambda m: job_tracker.add_log(job_id, m),
-            on_progress=lambda step, name, total: job_tracker.update_progress(job_id, step, name, total))
+            on_progress=lambda step, name, total: job_tracker.update_progress(job_id, step, name, total),
+            should_cancel=_export_cancelled(job_id))
         (export_import.exports_dir() / f"{job_id}.name").write_text(filename)
         job = job_tracker.get_job(job_id)
         if job:
             job.download_url = f"/api/backups/exports/{job_id}"
         job_tracker.finish_job(job_id, True)
         event_log.log_event("backup", f"Export {label} erstellt ({out.stat().st_size} Bytes)")
+    except export_import.ExportCancelled:
+        out.unlink(missing_ok=True)
+        job_tracker.cancel_job(job_id)
+        event_log.log_event("backup", f"Export {label} abgebrochen")
     except Exception as exc:  # noqa: BLE001
         out.unlink(missing_ok=True)
         _bg_logger.exception("Export %s fehlgeschlagen", label)
@@ -1037,10 +1048,56 @@ def _run_export_job(job_id: str, items: list, landscape: Optional[dict], label: 
         event_log.log_event("backup", f"Export {label} fehlgeschlagen: {exc}", level="error")
 
 
+# Direct downloads ("Durchreichen"): prepared by POST .../export?direct=1,
+# started when the browser fetches GET /exports/{job_id}. Not fetched within
+# _DIRECT_START_TIMEOUT -> dropped.
+_DIRECT_START_TIMEOUT = 5 * 60
+_direct_exports: dict = {}
+_direct_lock = threading.Lock()
+
+
+def _expire_direct_exports() -> None:
+    import time
+    now = time.time()
+    with _direct_lock:
+        stale = [jid for jid, d in _direct_exports.items() if now - d["created"] > _DIRECT_START_TIMEOUT]
+        for jid in stale:
+            _direct_exports.pop(jid, None)
+    for jid in stale:
+        job_tracker.finish_job(jid, False, "Download wurde nicht gestartet")
+
+
+def _run_direct_export(job_id: str, pipe, items: list, landscape: Optional[dict], label: str):
+    from app import export_import
+    cancelled = _export_cancelled(job_id)
+    try:
+        export_import.write_export(
+            items, pipe, landscape=landscape, on_log=lambda m: job_tracker.add_log(job_id, m),
+            on_progress=lambda step, name, total: job_tracker.update_progress(job_id, step, name, total),
+            should_cancel=lambda: cancelled() or pipe.aborted)
+        pipe.finish()
+        job_tracker.finish_job(job_id, True)
+        event_log.log_event("backup", f"Download {label} abgeschlossen ({pipe.bytes_written} Bytes)")
+    except export_import.ExportCancelled as exc:
+        pipe.finish(exc)
+        job_tracker.cancel_job(job_id, "Vom Nutzer abgebrochen" if cancelled() else str(exc))
+        event_log.log_event("backup", f"Download {label} abgebrochen")
+    except Exception as exc:  # noqa: BLE001
+        pipe.finish(exc)
+        _bg_logger.exception("Download %s fehlgeschlagen", label)
+        job_tracker.finish_job(job_id, False, str(exc))
+        event_log.log_event("backup", f"Download {label} fehlgeschlagen: {exc}", level="error")
+
+
 @router.post("/{backup_id}/export")
-def export_backup(backup_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    """Builds a complete, self-contained export file of this backup point
-    (all data incl. image - also for chains, restic and group backups)."""
+def export_backup(backup_id: int, direct: bool = False, db: Session = Depends(get_db),
+                  user: User = Depends(get_current_user)):
+    """Complete, self-contained export of this backup point (all data incl.
+    image - also for chains, restic and group backups).
+
+    direct=1: passed straight through to the browser - the download starts
+    right away and nothing is stored on this system. Otherwise the export
+    file is built first and downloaded when it is ready."""
     record = db.query(BackupRecord).filter(BackupRecord.id == backup_id).first()
     if not record:
         raise HTTPException(404, "Backup nicht gefunden")
@@ -1056,22 +1113,47 @@ def export_backup(backup_id: int, db: Session = Depends(get_db), user: User = De
     safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in record.name)
     filename = f"{safe}_{Path(record.path).name}.dbm-export.tar"
     label = f"{record.name} ({Path(record.path).name})"
-    job = job_tracker.create_job("export", f"Export {label}", total_steps=len(items) + 2)
+    total = len(items) + (1 if landscape else 0)
+    if direct:
+        import time
+        _expire_direct_exports()
+        job = job_tracker.create_job("export", f"Download {label}", total_steps=total)
+        job_tracker.update_progress(job.id, 0, "Warte auf den Browser", total)
+        with _direct_lock:
+            _direct_exports[job.id] = {"items": items, "landscape": landscape, "label": label,
+                                       "filename": filename, "created": time.time()}
+        return {"job_id": job.id, "download_url": f"/api/backups/exports/{job.id}"}
+    job = job_tracker.create_job("export", f"Export {label}", total_steps=total)
     threading.Thread(target=_run_export_job, args=(job.id, items, landscape, label, filename), daemon=True).start()
     return {"job_id": job.id}
 
 
 @router.get("/exports/{job_id}")
 def download_export(job_id: str, user: User = Depends(get_current_user)):
+    from starlette.background import BackgroundTask
+
     from app import export_import
     if not job_id.replace("-", "").isalnum():
         raise HTTPException(400, "Ungültige Export-ID")
+    with _direct_lock:
+        direct = _direct_exports.pop(job_id, None)
+    if direct is not None:
+        pipe = export_import.ExportPipe()
+        threading.Thread(target=_run_direct_export,
+                         args=(job_id, pipe, direct["items"], direct["landscape"], direct["label"]),
+                         daemon=True, name=f"export-{job_id[:8]}").start()
+        return export_import.pipe_response(pipe, direct["filename"])
     f = export_import.exports_dir() / f"{job_id}.tar"
     if not f.exists():
         raise HTTPException(404, "Export nicht (mehr) vorhanden - bitte neu erstellen")
     name_file = export_import.exports_dir() / f"{job_id}.name"
     filename = name_file.read_text() if name_file.exists() else f.name
-    return FileResponse(f, filename=filename, media_type="application/x-tar")
+
+    def _remove():  # downloaded completely: no reason to keep it on this system
+        f.unlink(missing_ok=True)
+        name_file.unlink(missing_ok=True)
+
+    return FileResponse(f, filename=filename, media_type="application/x-tar", background=BackgroundTask(_remove))
 
 
 def _run_import_job(job_id: str, upload: Path):

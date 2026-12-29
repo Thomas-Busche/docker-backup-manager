@@ -78,9 +78,10 @@ def _derive_keys(master_key: bytes) -> tuple[bytes, bytes]:
     return okm[:32], okm[32:]
 
 
-def encrypt_file(src: Path, remove_source: bool = True) -> Path:
+def encrypt_file(src: Path, remove_source: bool = True, dest: Optional[Path] = None) -> Path:
     """Encrypts src in place, writing `<src>.enc` and removing the plaintext.
-    Returns the new encrypted path."""
+    dest: write the encrypted file there instead (e.g. a staging folder, so
+    nothing is written next to src). Returns the new encrypted path."""
     master_key = _master_key()
     if master_key is None:
         raise RuntimeError("Encryption requested but DBM_ENCRYPTION_KEY is not set")
@@ -92,8 +93,8 @@ def encrypt_file(src: Path, remove_source: bool = True) -> Path:
     tag = hmac.HMAC(hmac_key, hashes.SHA256())
     tag.update(iv)
 
-    dest = src.with_name(src.name + ENCRYPTED_SUFFIX)
-    tmp_fd, tmp_name = tempfile.mkstemp(dir=str(src.parent), prefix=".dbm-enc-")
+    dest = Path(dest) if dest is not None else src.with_name(src.name + ENCRYPTED_SUFFIX)
+    tmp_fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=".dbm-enc-")
     try:
         with os.fdopen(tmp_fd, "wb") as fout, open(src, "rb") as fin:
             fout.write(iv)

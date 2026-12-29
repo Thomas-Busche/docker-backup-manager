@@ -736,12 +736,15 @@ class RepoMissing(RuntimeError):
 
 
 def dump_snapshot_to_file(
-    repo_url: str, env: dict, password: str, snapshot_id: str, dest_path: Path
+    repo_url: str, env: dict, password: str, snapshot_id: str, dest_path: Path,
+    gzip_level: Optional[int] = None,
 ) -> None:
     """
     Extrahiert data.tar aus einem Restic-Snapshot in eine lokale Datei.
     Die Datei kann anschließend per 'tar xf' in ein Docker-Volume eingespielt werden.
+    gzip_level: direkt gzip-komprimiert schreiben (ohne unkomprimierte Zwischendatei).
     """
+    import gzip
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     proc = subprocess.Popen(
         [RESTIC_BIN, "-r", repo_url, "dump", snapshot_id, "data.tar"],
@@ -749,11 +752,26 @@ def dump_snapshot_to_file(
         stderr=subprocess.PIPE,
         env=_full_env(env, password),
     )
-    with open(dest_path, "wb") as f:
-        for chunk in iter(lambda: proc.stdout.read(1024 * 1024), b""):
-            f.write(chunk)
-    stderr = proc.stderr.read()
+    # stderr in a thread: a chatty restic must not block on a full stderr pipe
+    err_chunks: list = []
+    err_reader = threading.Thread(target=lambda: err_chunks.append(proc.stderr.read()), daemon=True)
+    err_reader.start()
+    try:
+        with open(dest_path, "wb") as raw:
+            f = gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=gzip_level) if gzip_level else raw
+            try:
+                for chunk in iter(lambda: proc.stdout.read(1024 * 1024), b""):
+                    f.write(chunk)
+            finally:
+                if f is not raw:
+                    f.close()
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
     code = proc.wait()
+    err_reader.join()
+    stderr = b"".join(err_chunks)
     if code != 0:
         raise RuntimeError(
             f"restic dump fehlgeschlagen: {stderr.decode(errors='replace').strip()}"

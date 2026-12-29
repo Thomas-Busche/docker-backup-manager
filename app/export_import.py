@@ -11,9 +11,16 @@ backup and restores like one - no storage target or restic repo needed.
 
 File format (an uncompressed .tar; the archives inside are gzipped already):
 
-    dbm-export.json                 manifest (format version, type, members)
     <container>/<ts>/...            one ordinary full backup per container
     _landscapes/<group>/<ts>/...    group backups: the group folder
+    dbm-export.json                 manifest (format version, type, members,
+                                    every file with its size) - written last
+
+The tar is written one file at a time (write_export), so it can go straight
+to the browser while it is being put together ("Durchreichen"), or into a
+file that is downloaded afterwards (build_export). Either way only the file
+currently being added needs temporary disk space, and data fetched from a
+storage target for the export is removed again right after.
 
 Encryption: if DBM_ENCRYPTION_KEY is set, the exported backup folders are
 encrypted file by file like every other backup (importing needs the same key);
@@ -22,8 +29,9 @@ without a key the export is plaintext.
 from __future__ import annotations
 
 import datetime
-import gzip
+import io
 import json
+import os
 import logging
 import shutil
 import tarfile
@@ -56,26 +64,65 @@ def exports_dir() -> Path:
     return d
 
 
-def cleanup_old_exports(now: Optional[float] = None) -> None:
+def cleanup_old_exports(now: Optional[float] = None) -> int:
+    """Removes finished export files (and their leftovers) older than
+    EXPORT_TTL_SECONDS. Runs hourly and before every export. Returns how
+    many files were removed."""
     import time
     now = now or time.time()
-    for f in exports_dir().glob("*.tar"):
+    removed = 0
+    for f in exports_dir().iterdir():
+        if not f.is_file() or f.name.startswith("upload-"):
+            continue
         try:
             if now - f.stat().st_mtime > EXPORT_TTL_SECONDS:
                 f.unlink()
+                removed += 1
         except OSError:
             pass
+    return removed
+
+
+# Temp entries in BACKUPS_DIR/.tmp that only live while an export, import,
+# restore or decryption runs. After a restart nothing of that is running any
+# more, so whatever is left there is garbage (e.g. the app was restarted in
+# the middle of an export).
+_TEMP_PREFIXES = ("dbm-export-", "dbm-chain-", "dbm-decrypt-", "dbm-mount-restore-", ".dbm-enc-", ".dbm-part-")
+
+
+def find_startup_leftovers() -> list[Path]:
+    """Lists the leftovers to remove at startup. Called before anything can
+    start a new job, so everything listed is from before the restart."""
+    root = BACKUPS_DIR / ".tmp"
+    if not root.is_dir():
+        return []
+    found = [p for p in root.iterdir() if p.name.startswith(_TEMP_PREFIXES)]
+    edir = root / EXPORTS_DIR_NAME
+    if edir.is_dir():
+        found += [p for p in edir.iterdir()]  # files are only reachable through a job, jobs are gone now
+    return found
+
+
+def remove_paths(paths: list[Path]) -> int:
+    n = 0
+    for p in paths:
+        try:
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+            n += 1
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning("Konnte %s nicht entfernen", p, exc_info=True)
+    return n
 
 
 def _staging() -> tempfile.TemporaryDirectory:
     root = BACKUPS_DIR / ".tmp"
     root.mkdir(parents=True, exist_ok=True)
     return tempfile.TemporaryDirectory(dir=root, prefix="dbm-export-")
-
-
-def _gzip_file(src: Path, dest: Path) -> None:
-    with open(src, "rb") as fin, gzip.open(dest, "wb", compresslevel=6) as fout:
-        shutil.copyfileobj(fin, fout, 1024 * 1024)
 
 
 def _normalize_meta(meta: dict, source_key: str) -> dict:
@@ -85,176 +132,287 @@ def _normalize_meta(meta: dict, source_key: str) -> dict:
     return meta
 
 
-def _export_streamed(src: Path, dest: Path, meta: dict, stream_target, rel_key: str, _log) -> None:
-    """Folder whose data lives on the streaming target (restic repo or plain stream)."""
+def _sanitize(name: str) -> str:
+    from app.backup_engine import sanitize_name
+    return sanitize_name(name)
+
+
+class ExportCancelled(Exception):
+    pass
+
+
+class _TarSink:
+    """Writes the export tar one file at a time.
+
+    Every file goes into the tar as soon as it exists and temp files are
+    deleted right after, so an export never needs more than one file's worth
+    of extra disk space - no staging copy of the whole backup. With
+    encryption enabled, plaintext files are encrypted into the work folder on
+    the way (nothing is ever written next to the source backup); files that
+    are already encrypted at rest with the same key are passed through as
+    they are."""
+
+    def __init__(self, tar: tarfile.TarFile, work: Path, should_cancel: Callable[[], bool]):
+        self.tar = tar
+        self.work = work
+        self.should_cancel = should_cancel
+        self.encrypt = encryption.is_enabled()
+        self.files: dict[str, int] = {}
+
+    def check(self) -> None:
+        if self.should_cancel():
+            raise ExportCancelled("Vom Nutzer abgebrochen")
+
+    def add(self, arcname: str, path: Path, temp: bool = False, already_encrypted: bool = False) -> None:
+        path = Path(path)
+        try:
+            self.check()
+            if self.encrypt and not already_encrypted:
+                enc = self.work / f".dbm-enc-out-{os.urandom(6).hex()}"
+                try:
+                    encryption.encrypt_file(path, remove_source=False, dest=enc)
+                    self._add(arcname + encryption.ENCRYPTED_SUFFIX, enc)
+                finally:
+                    enc.unlink(missing_ok=True)
+            else:
+                self._add(arcname, path)
+        finally:
+            if temp:
+                path.unlink(missing_ok=True)
+
+    def add_bytes(self, arcname: str, data: bytes) -> None:
+        tmp = self.work / f".dbm-small-{os.urandom(6).hex()}"
+        tmp.write_bytes(data)
+        self.add(arcname, tmp, temp=True)
+
+    def has(self, arcname: str) -> bool:
+        return arcname in self.files or arcname + encryption.ENCRYPTED_SUFFIX in self.files
+
+    def _add(self, arcname: str, path: Path) -> None:
+        info = self.tar.gettarinfo(str(path), arcname=arcname)
+        info.uid = info.gid = 0
+        info.uname = info.gname = ""
+        info.mtime = int(info.mtime)  # a float mtime would cost an extra PAX header per file
+        with open(path, "rb") as f:
+            self.tar.addfile(info, f)
+        self.files[arcname] = info.size
+
+
+class _CancellableWriter:
+    """File object for tarfile that checks should_cancel on every write, so
+    a cancel also stops in the middle of a multi-GB image.tar."""
+
+    def __init__(self, f, should_cancel: Callable[[], bool]):
+        self._f = f
+        self._should_cancel = should_cancel
+
+    def write(self, data) -> int:
+        if self._should_cancel():
+            raise ExportCancelled("Vom Nutzer abgebrochen")
+        return self._f.write(data)
+
+    def flush(self) -> None:
+        self._f.flush()
+
+
+def _export_streamed(sink: _TarSink, src: Path, key: str, meta: dict, stream_target, work: Path, _log) -> None:
+    """Folder whose data lives on the streaming target (restic repo or plain
+    stream): every volume/bind/image is fetched into work, added, deleted."""
     for rel in ("container.json", "networks.json"):
-        if (src / rel).exists():
-            shutil.copy2(src / rel, dest / rel)
+        if chain.file_exists(src, rel):
+            with chain.plain_file(src, rel) as p:
+                sink.add(f"{key}/{rel}", p)
     if not stream_target:
         raise RuntimeError("Die Daten dieser Sicherung liegen auf einem Speicherziel, das nicht mehr verfügbar ist")
     target_type, config_json, _tid = stream_target
-    (dest / "volumes").mkdir(exist_ok=True)
     binds = meta.get("bind_mounts") or []
-    if binds:
-        (dest / "binds").mkdir(exist_ok=True)
+    tmp = work / f".dbm-part-{os.urandom(6).hex()}"
     if meta.get("backup_engine") == "restic":
         repo_url, env, conf = restic_engine.repo_url_and_env(
             target_type, json.loads(config_json or "{}"), meta.get("container_name") or src.parent.name)
         password = meta.get("restic_password") or restic_engine.get_password()
         snaps = meta.get("restic_snapshot_ids") or {}
         try:
-            with tempfile.TemporaryDirectory(dir=dest) as tmp:
-                for vol in meta.get("volumes", []):
-                    _log(f"Restic: Volume {vol}")
-                    raw = Path(tmp) / "data.tar"
-                    restic_engine.dump_snapshot_to_file(repo_url, env, password, snaps[vol], raw)
-                    _gzip_file(raw, dest / "volumes" / f"{_sanitize(vol)}.tar.gz")
-                    raw.unlink()
-                for bind in binds:
-                    key = f"bind_{_sanitize(bind['destination'])}"
-                    _log(f"Restic: Bind-Mount {bind['destination']}")
-                    raw = Path(tmp) / "data.tar"
-                    restic_engine.dump_snapshot_to_file(repo_url, env, password, snaps[key], raw)
-                    _gzip_file(raw, dest / "binds" / bind["filename"])
-                    raw.unlink()
-                if snaps.get("__image__"):
-                    _log("Restic: Image")
-                    restic_engine.dump_snapshot_to_file(repo_url, env, password, snaps["__image__"],
-                                                        dest / "image.tar")
+            for vol in meta.get("volumes", []):
+                sink.check()
+                _log(f"Restic: Volume {vol}")
+                restic_engine.dump_snapshot_to_file(repo_url, env, password, snaps[vol], tmp, gzip_level=6)
+                sink.add(f"{key}/volumes/{_sanitize(vol)}.tar.gz", tmp, temp=True)
+            for bind in binds:
+                sink.check()
+                _log(f"Restic: Bind-Mount {bind['destination']}")
+                restic_engine.dump_snapshot_to_file(repo_url, env, password,
+                                                    snaps[f"bind_{_sanitize(bind['destination'])}"], tmp,
+                                                    gzip_level=6)
+                sink.add(f"{key}/binds/{bind['filename']}", tmp, temp=True)
+            if snaps.get("__image__"):
+                sink.check()
+                _log("Restic: Image")
+                restic_engine.dump_snapshot_to_file(repo_url, env, password, snaps["__image__"], tmp)
+                sink.add(f"{key}/image.tar", tmp, temp=True)
         finally:
+            tmp.unlink(missing_ok=True)
             if conf:
                 restic_engine.rclone_backends.discard_conf(conf)
     else:
-        for vol in meta.get("volumes", []):
-            name = f"{_sanitize(vol)}.tar.gz"
-            _log(f"Lade Volume {vol}")
-            storage_sync.download_from_target(target_type, config_json, f"{rel_key}/volumes/{name}",
-                                              dest / "volumes" / name)
-        for bind in binds:
-            storage_sync.download_from_target(target_type, config_json, f"{rel_key}/binds/{bind['filename']}",
-                                              dest / "binds" / bind["filename"])
-    if not (dest / "image.tar").exists():
-        if (src / "image.tar").exists():
-            shutil.copy2(src / "image.tar", dest / "image.tar")
+        try:
+            for vol in meta.get("volumes", []):
+                sink.check()
+                name = f"{_sanitize(vol)}.tar.gz"
+                _log(f"Lade Volume {vol}")
+                storage_sync.download_from_target(target_type, config_json, f"{key}/volumes/{name}", tmp)
+                sink.add(f"{key}/volumes/{name}", tmp, temp=True)
+            for bind in binds:
+                sink.check()
+                storage_sync.download_from_target(target_type, config_json, f"{key}/binds/{bind['filename']}", tmp)
+                sink.add(f"{key}/binds/{bind['filename']}", tmp, temp=True)
+        finally:
+            tmp.unlink(missing_ok=True)
+    if not sink.has(f"{key}/image.tar"):
+        if chain.file_exists(src, "image.tar"):
+            with chain.plain_file(src, "image.tar") as p:
+                sink.add(f"{key}/image.tar", p)
         else:
+            sink.check()
             _log("Lade Image")
-            storage_sync.download_from_target(target_type, config_json, f"{rel_key}/image.tar", dest / "image.tar")
+            try:
+                storage_sync.download_from_target(target_type, config_json, f"{key}/image.tar", tmp)
+                sink.add(f"{key}/image.tar", tmp, temp=True)
+            finally:
+                tmp.unlink(missing_ok=True)
 
 
-def _sanitize(name: str) -> str:
-    from app.backup_engine import sanitize_name
-    return sanitize_name(name)
+def _skip_in_export(rel: str) -> bool:
+    name = rel[:-len(encryption.ENCRYPTED_SUFFIX)] if rel.endswith(encryption.ENCRYPTED_SUFFIX) else rel
+    return name == "meta.json" or name.endswith(chain.MANIFEST_SUFFIX) or Path(name).name.startswith(".")
 
 
-def export_container_dir(backup_dir: Path, dest: Path, stream_target=None, fetch_missing=None,
-                         on_log: Log = None) -> dict:
-    """Writes the complete state of one container backup into dest as an
-    ordinary plaintext full backup. Returns its meta.json."""
+def _export_container(sink: _TarSink, backup_dir: Path, work: Path, stream_target=None, fetch_missing=None,
+                      on_log: Log = None, should_cancel: Callable[[], bool] = lambda: False) -> dict:
+    """Adds the complete state of one container backup to the export as an
+    ordinary full backup under its key. Returns its (normalized) meta.json.
+
+    Whatever has to come from a storage target (the whole backup folder, or
+    chain members missing locally) is fetched into work and removed again -
+    it does not stay in the backup folder."""
     _log = on_log or (lambda m: None)
     backup_dir = Path(backup_dir)
-    rel_key = storage_sync._relative_key(backup_dir)
-    dest.mkdir(parents=True, exist_ok=True)
-    if not backup_dir.exists():
+    key = storage_sync._relative_key(backup_dir)
+    fetched_root = work / "fetched"
+    if not chain.file_exists(backup_dir, "meta.json"):
         if not stream_target:
             raise RuntimeError("Sicherung ist lokal nicht vorhanden und es gibt kein Speicherziel zum Nachladen")
         _log("Lade Sicherung vom Speicherziel")
-        storage_sync.download_full_backup_from_target(stream_target[0], stream_target[1], rel_key, backup_dir)
+        local = fetched_root / key
+        storage_sync.download_full_backup_from_target(stream_target[0], stream_target[1], key, local)
+        backup_dir = local
     if encryption.is_backup_encrypted(backup_dir) and not encryption.is_enabled():
         raise RuntimeError("Sicherung ist verschlüsselt, auf diesem System ist aber kein DBM_ENCRYPTION_KEY gesetzt")
 
     meta = chain.read_meta(backup_dir)
     if chain.is_chain_meta(meta):
         _log("Stelle den Zeitpunkt aus der Sicherungskette zusammen")
-        chain.materialize(backup_dir, dest, fetch_missing=fetch_missing, on_log=on_log)
-    elif encryption.is_backup_encrypted(backup_dir):
-        with encryption.decrypt_directory_to_temp(backup_dir) as plain:
-            _copy_or_fetch(Path(plain), dest, meta, stream_target, rel_key, _log)
+        for rel, p in chain.iter_point_files(backup_dir, work, fetch_missing=fetch_missing, on_log=on_log,
+                                             should_cancel=should_cancel, resolver_root=BACKUPS_DIR,
+                                             fetch_root=fetched_root):
+            sink.add(f"{key}/{rel}", p)
+    elif meta.get("streamed_target_id") is not None:
+        _export_streamed(sink, backup_dir, key, meta, stream_target, work, _log)
     else:
-        _copy_or_fetch(backup_dir, dest, meta, stream_target, rel_key, _log)
-
-    for leftover in list(dest.rglob("*.manifest.json.gz")):
-        leftover.unlink()
-    meta = _normalize_meta(json.loads((dest / "meta.json").read_text()) if (dest / "meta.json").exists() else meta,
-                           rel_key)
-    (dest / "meta.json").write_text(json.dumps(meta, indent=2))
-    missing = [p for p in ("container.json", "image.tar") if not (dest / p).exists()]
+        for p in sorted(backup_dir.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(backup_dir).as_posix()
+            if _skip_in_export(rel):
+                continue
+            # files encrypted at rest with this system's key go through as they are
+            sink.add(f"{key}/{rel}", p, already_encrypted=rel.endswith(encryption.ENCRYPTED_SUFFIX))
+    missing = [p for p in ("container.json", "image.tar") if not sink.has(f"{key}/{p}")]
     if missing:
         raise RuntimeError(f"Export unvollständig, es fehlt: {', '.join(missing)}")
+    meta = _normalize_meta(meta, key)
+    sink.add_bytes(f"{key}/meta.json", json.dumps(meta, indent=2).encode())
+    if fetched_root.exists():
+        shutil.rmtree(fetched_root, ignore_errors=True)
     return meta
 
 
-def _copy_or_fetch(src: Path, dest: Path, meta: dict, stream_target, rel_key: str, _log) -> None:
-    if meta.get("streamed_target_id") is not None:
-        _export_streamed(src, dest, meta, stream_target, rel_key, _log)
-        (dest / "meta.json").write_text(json.dumps(meta))
-    else:
-        shutil.copytree(src, dest, dirs_exist_ok=True)
+def write_export(items: list[dict], fileobj, landscape: Optional[dict] = None, on_log: Log = None,
+                 on_progress: Optional[Callable[[int, str, int], None]] = None,
+                 should_cancel: Optional[Callable[[], bool]] = None) -> dict:
+    """Writes an export tar to fileobj (only write() is needed, so it can be
+    a network stream). items: [{"record_path", "stream_target",
+    "fetch_missing"}] - one per container backup. landscape: {"path", "name"}
+    for a group backup. Returns the manifest.
+
+    The manifest comes last and lists every file with its size: a download
+    that broke off has no manifest and is rejected on import."""
+    _log = on_log or (lambda m: None)
+    should_cancel = should_cancel or (lambda: False)
+    total = len(items) + (1 if landscape else 0)
+    with _staging() as tmp:
+        work = Path(tmp)
+        with tarfile.open(fileobj=_CancellableWriter(fileobj, should_cancel), mode="w|",
+                          format=tarfile.PAX_FORMAT) as tar:
+            sink = _TarSink(tar, work, should_cancel)
+            members = []
+            for i, item in enumerate(items, 1):
+                src = Path(item["record_path"])
+                key = storage_sync._relative_key(src)
+                if on_progress:
+                    on_progress(i, f"Exportiere {src.parent.name}", total)
+                _log(f"Exportiere {key}")
+                meta = _export_container(sink, src, work, item.get("stream_target"), item.get("fetch_missing"),
+                                         on_log=on_log, should_cancel=should_cancel)
+                members.append({"name": meta.get("container_name") or src.parent.name, "key": key,
+                                "created_at": meta.get("created_at")})
+            manifest = {"format": FORMAT, "version": FORMAT_VERSION,
+                        "type": "landscape" if landscape else "container",
+                        "exported_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "encrypted": encryption.is_enabled(), "members": members}
+            if landscape:
+                if on_progress:
+                    on_progress(total, "Gruppensicherung", total)
+                lsrc = Path(landscape["path"])
+                lkey = storage_sync._relative_key(lsrc)
+                lmeta = {}
+                if chain.file_exists(lsrc, "meta.json"):
+                    with chain.plain_file(lsrc, "meta.json") as p:
+                        lmeta = _read_json(Path(p))
+                lmeta = _normalize_meta(lmeta, lkey)
+                lmeta.setdefault("landscape_name", landscape["name"])
+                sink.add_bytes(f"{lkey}/meta.json", json.dumps(lmeta, indent=2).encode())
+                for m in members:  # member links: rewritten to local paths on import
+                    sink.add_bytes(f"{lkey}/{m['name']}.json", json.dumps(
+                        {"container_name": m["name"], "backup_key": m["key"], "backup_level": "full"}).encode())
+                manifest["landscape"] = {"name": landscape["name"], "key": lkey,
+                                         "created_at": lmeta.get("created_at")}
+            manifest["files"] = dict(sink.files)
+            data = json.dumps(manifest, indent=2).encode()
+            info = tarfile.TarInfo(MANIFEST)
+            info.size = len(data)
+            info.mtime = int(datetime.datetime.now().timestamp())
+            tar.addfile(info, io.BytesIO(data))
+    _log("Export fertig")
+    return manifest
 
 
 def build_export(items: list[dict], out_file: Path, landscape: Optional[dict] = None,
-                 on_log: Log = None, on_progress: Optional[Callable[[int, str, int], None]] = None) -> dict:
-    """items: [{"record_path", "stream_target", "fetch_missing"}] - one per
-    container backup. landscape: {"path", "name"} for a group backup.
-    Writes the export tar to out_file and returns its manifest."""
-    _log = on_log or (lambda m: None)
-    total = len(items) + 2
-    with _staging() as tmp:
-        root = Path(tmp)
-        members = []
-        for i, item in enumerate(items, 1):
-            src = Path(item["record_path"])
-            key = storage_sync._relative_key(src)
-            if on_progress:
-                on_progress(i, f"Exportiere {src.parent.name}", total)
-            _log(f"Exportiere {key}")
-            meta = export_container_dir(src, root / key, item.get("stream_target"), item.get("fetch_missing"),
-                                        on_log=on_log)
-            members.append({"name": meta.get("container_name") or src.parent.name, "key": key,
-                            "created_at": meta.get("created_at")})
-        manifest = {"format": FORMAT, "version": FORMAT_VERSION,
-                    "type": "landscape" if landscape else "container",
-                    "exported_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "encrypted": encryption.is_enabled(), "members": members}
-        if landscape:
-            lkey = storage_sync._relative_key(Path(landscape["path"]))
-            ldir = root / lkey
-            ldir.mkdir(parents=True, exist_ok=True)
-            lsrc = Path(landscape["path"])
-            lmeta = {}
-            if lsrc.exists():
-                if encryption.is_backup_encrypted(lsrc):
-                    with encryption.decrypt_directory_to_temp(lsrc) as plain:
-                        lmeta = _read_json(Path(plain) / "meta.json")
-                else:
-                    lmeta = _read_json(lsrc / "meta.json")
-            lmeta = _normalize_meta(lmeta, lkey)
-            lmeta.setdefault("landscape_name", landscape["name"])
-            (ldir / "meta.json").write_text(json.dumps(lmeta, indent=2))
-            for m in members:  # member links: rewritten to local paths on import
-                (ldir / f"{m['name']}.json").write_text(json.dumps(
-                    {"container_name": m["name"], "backup_key": m["key"], "backup_level": "full"}))
-            manifest["landscape"] = {"name": landscape["name"], "key": lkey,
-                                     "created_at": lmeta.get("created_at")}
-        if encryption.is_enabled():
-            if on_progress:
-                on_progress(total - 1, "Verschlüssele Export", total)
-            for m in members:
-                encryption.encrypt_directory_in_place(root / m["key"])
-            if landscape:
-                encryption.encrypt_directory_in_place(root / manifest["landscape"]["key"])
-        (root / MANIFEST).write_text(json.dumps(manifest, indent=2))
-        if on_progress:
-            on_progress(total, "Schreibe Exportdatei", total)
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-        partial = out_file.with_suffix(".partial")
-        with tarfile.open(partial, "w") as tar:
-            tar.add(root / MANIFEST, arcname=MANIFEST)
-            for m in members:
-                tar.add(root / m["key"], arcname=m["key"])
-            if landscape:
-                tar.add(root / manifest["landscape"]["key"], arcname=manifest["landscape"]["key"])
+                 on_log: Log = None, on_progress: Optional[Callable[[int, str, int], None]] = None,
+                 should_cancel: Optional[Callable[[], bool]] = None) -> dict:
+    """Writes the export into a file (the "prepare as a file" way). Nothing
+    is left behind if it fails or is cancelled."""
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    partial = out_file.with_suffix(".partial")
+    try:
+        with open(partial, "wb") as f:
+            manifest = write_export(items, f, landscape, on_log, on_progress, should_cancel)
         partial.rename(out_file)
-    _log(f"Export fertig: {out_file.stat().st_size} Bytes")
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    if on_log:
+        on_log(f"Exportdatei: {out_file.stat().st_size} Bytes")
     return manifest
 
 
@@ -282,14 +440,18 @@ def _safe_members(tar: tarfile.TarFile, allowed_roots: set[str]):
 
 
 def read_manifest(export_file: Path) -> dict:
-    with tarfile.open(export_file, "r") as tar:
-        try:
-            f = tar.extractfile(MANIFEST)
-        except KeyError:
-            f = None
-        if f is None:
-            raise RuntimeError("Keine Exportdatei des Docker Backup Managers (dbm-export.json fehlt)")
-        manifest = json.loads(f.read())
+    try:
+        with tarfile.open(export_file, "r") as tar:
+            try:
+                f = tar.extractfile(MANIFEST)
+            except KeyError:
+                f = None
+            if f is None:
+                raise RuntimeError("Keine Exportdatei des Docker Backup Managers oder nicht vollständig "
+                                   "heruntergeladen (dbm-export.json fehlt)")
+            manifest = json.loads(f.read())
+    except tarfile.TarError as exc:
+        raise RuntimeError(f"Exportdatei nicht vollständig heruntergeladen oder beschädigt ({exc})") from exc
     if manifest.get("format") != FORMAT or int(manifest.get("version", 0)) > FORMAT_VERSION:
         raise RuntimeError("Unbekanntes Exportformat")
     if manifest.get("encrypted") and not encryption.is_enabled():
@@ -362,6 +524,10 @@ def import_export(export_file: Path, db, on_log: Log = None,
         for k in roots:
             if not (Path(tmp) / k).is_dir():
                 raise RuntimeError(f"Exportdatei unvollständig: {k} fehlt")
+        for arc, size in (manifest.get("files") or {}).items():
+            p = Path(tmp) / arc
+            if not p.is_file() or p.stat().st_size != int(size):
+                raise RuntimeError(f"Exportdatei unvollständig oder beschädigt: {arc}")
         _step(2, "In den Katalog übernehmen", 0)
         for k in roots:
             dest = BACKUPS_DIR / k
@@ -422,3 +588,122 @@ def _parse(value: Optional[str]) -> datetime.datetime:
         except ValueError:
             pass
     return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
+# ---------------------------------------------------------------------------
+# Passing the export straight through to the browser
+# ---------------------------------------------------------------------------
+
+class ExportPipe:
+    """Connects write_export (running in a worker thread) with the HTTP
+    response: the worker writes, the response reads. Only a few MB are
+    buffered in memory, nothing is put on disk.
+
+    If the browser goes away (download cancelled, tab closed, connection
+    lost), the reader calls abort(): the next write in the worker raises
+    ExportCancelled and the export cleans up its temp files right away. A
+    worker that cannot get rid of data for IDLE_TIMEOUT seconds gives up the
+    same way, so a stuck connection never keeps temp files forever."""
+
+    CHUNK = 1024 * 1024
+    IDLE_TIMEOUT = 15 * 60
+    _DONE = object()
+
+    def __init__(self, max_chunks: int = 8):
+        import queue
+        import threading
+        self._q: "queue.Queue" = queue.Queue(maxsize=max_chunks)
+        self._aborted = threading.Event()
+        self._buf = bytearray()
+        self.error: Optional[BaseException] = None
+        self.bytes_written = 0
+
+    # --- worker side ---
+    def write(self, data) -> int:
+        self._buf += data
+        if len(self._buf) >= self.CHUNK:
+            self._put(bytes(self._buf))
+            self._buf.clear()
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+    def _put(self, item) -> None:
+        import queue
+        import time
+        deadline = time.monotonic() + self.IDLE_TIMEOUT
+        while True:
+            if self._aborted.is_set():
+                raise ExportCancelled("Download abgebrochen")
+            try:
+                self._q.put(item, timeout=0.5)
+                if isinstance(item, bytes):
+                    self.bytes_written += len(item)
+                return
+            except queue.Full:
+                if time.monotonic() > deadline:
+                    self._aborted.set()
+                    raise ExportCancelled("Download hängt (keine Daten abgeholt)")
+
+    def finish(self, error: Optional[BaseException] = None) -> None:
+        """Called by the worker when write_export returned or failed."""
+        self.error = error
+        try:
+            if error is None and self._buf:
+                self._put(bytes(self._buf))
+            self._buf.clear()
+            self._put(self._DONE)
+        except ExportCancelled:
+            pass
+
+    @property
+    def aborted(self) -> bool:
+        return self._aborted.is_set()
+
+    # --- response side ---
+    def abort(self) -> None:
+        self._aborted.set()
+
+    def get(self, timeout: float = 1.0):
+        """Next chunk, None on timeout, or ExportPipe._DONE at the end."""
+        import queue
+        try:
+            return self._q.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    async def body(self):
+        """Async iterator for StreamingResponse. Raises if the export failed,
+        so the connection is cut off and the browser marks the download as
+        failed instead of keeping a truncated file as finished."""
+        from starlette.concurrency import run_in_threadpool
+        try:
+            while True:
+                item = await run_in_threadpool(self.get)
+                if item is None:
+                    continue
+                if item is self._DONE:
+                    if self.error is not None:
+                        raise RuntimeError(f"Export abgebrochen: {self.error}")
+                    return
+                yield item
+        finally:
+            self.abort()
+
+
+def pipe_response(pipe: ExportPipe, filename: str):
+    """StreamingResponse for an ExportPipe that aborts the export as soon as
+    the response ends for whatever reason (also when the browser hangs up),
+    without relying on garbage collection to close the body iterator."""
+    from starlette.responses import StreamingResponse
+
+    class _PipeResponse(StreamingResponse):
+        async def __call__(self, scope, receive, send):
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                pipe.abort()
+
+    return _PipeResponse(pipe.body(), media_type="application/x-tar",
+                         headers={"Content-Disposition": f'attachment; filename="{filename}"'})

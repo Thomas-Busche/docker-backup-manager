@@ -81,15 +81,26 @@ def _wait(job_id):
     raise AssertionError("job hangs")
 
 
-def _export(tc, record_id, tmp_path):
-    resp = tc.post(f"/api/backups/{record_id}/export")
+def _export(tc, record_id, tmp_path, direct=False):
+    """direct: passed straight through ("Direkt herunterladen"), otherwise
+    built as a file first and downloaded when ready."""
+    from app import export_import
+    resp = tc.post(f"/api/backups/{record_id}/export" + ("?direct=1" if direct else ""))
     assert resp.status_code == 200, resp.text
-    job = _wait(resp.json()["job_id"])
+    if direct:
+        data = tc.get(resp.json()["download_url"])
+        job = _wait(resp.json()["job_id"])
+    else:
+        job = _wait(resp.json()["job_id"])
+        assert job.status == "success", job.error
+        data = tc.get(job.download_url)
     assert job.status == "success", job.error
-    data = tc.get(job.download_url)
     assert data.status_code == 200
     out = tmp_path / f"export-{record_id}.tar"
     out.write_bytes(data.content)
+    # nothing of the export stays on this system
+    assert not list(export_import.exports_dir().iterdir())
+    assert not list((export_import.BACKUPS_DIR / ".tmp").glob("dbm-export-*"))
     return out
 
 
@@ -114,7 +125,8 @@ def _import(tc, file):
     return job.result_backup_id
 
 
-def test_export_of_a_chain_point_imports_and_restores_exactly(env, tmp_path):
+@pytest.mark.parametrize("direct", [False, True], ids=["file", "direct"])
+def test_export_of_a_chain_point_imports_and_restores_exactly(env, tmp_path, direct):
     from app import backup_engine, backup_records, restore_engine
     from app.config import BACKUPS_DIR
     from app.database import SessionLocal
@@ -137,7 +149,7 @@ def test_export_of_a_chain_point_imports_and_restores_exactly(env, tmp_path):
     assert levels == ["full", "incremental", "incremental"]
     with TestClient(app) as tc:
         _login(tc)
-        export_file = _export(tc, ids[1], tmp_path)  # a point in the MIDDLE of the chain
+        export_file = _export(tc, ids[1], tmp_path, direct)  # a point in the MIDDLE of the chain
         with SessionLocal() as db:
             _wipe(db, [name])
         new_id = _import(tc, export_file)
@@ -162,7 +174,8 @@ def test_export_of_a_chain_point_imports_and_restores_exactly(env, tmp_path):
     assert restored_vol
 
 
-def test_export_of_a_restic_group_backup_imports_and_restores_exactly(env, tmp_path):
+@pytest.mark.parametrize("direct", [False, True], ids=["file", "direct"])
+def test_export_of_a_restic_group_backup_imports_and_restores_exactly(env, tmp_path, direct):
     from app import restore_engine, scheduler
     from app.database import SessionLocal
     from app.main import app
@@ -197,7 +210,7 @@ def test_export_of_a_restic_group_backup_imports_and_restores_exactly(env, tmp_p
         first_group_id = groups[0].id
     with TestClient(app) as tc:
         _login(tc)
-        export_file = _export(tc, first_group_id, tmp_path)  # the OLDER point
+        export_file = _export(tc, first_group_id, tmp_path, direct)  # the OLDER point
         with SessionLocal() as db:
             _wipe(db, [name, f"Grp {proj}"])
         shutil.rmtree(nas)  # restic repo gone too - only the file is left

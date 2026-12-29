@@ -283,6 +283,16 @@ def _purge_old_logs():
                     result["deleted"], result["size_before"] / 1e6, result["size_after"] / 1e6)
 
 
+def _cleanup_old_exports():
+    from app import export_import
+    try:
+        n = export_import.cleanup_old_exports()
+        if n:
+            logger.info("%d abgelaufene Exportdatei(en) entfernt", n)
+    except Exception:  # noqa: BLE001
+        logger.exception("Aufräumen alter Exportdateien fehlgeschlagen")
+
+
 def start():
     if not scheduler.running:
         scheduler.start()
@@ -291,6 +301,11 @@ def start():
     scheduler.add_job(
         _purge_old_logs, CronTrigger(hour=3, minute=30, timezone=TZ_NAME),
         id="log-rotation", replace_existing=True,
+    )
+    # Fertige Exportdateien, die nie heruntergeladen wurden, nach 24 h entfernen
+    scheduler.add_job(
+        _cleanup_old_exports, CronTrigger(minute=41, timezone=TZ_NAME),
+        id="export-cleanup", replace_existing=True,
     )
     # NetPulse-Kopplung: Containerliste stündlich und kurz nach dem Start übertragen (macht nichts, wenn aus)
     scheduler.add_job(

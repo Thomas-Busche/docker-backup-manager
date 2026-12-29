@@ -1103,13 +1103,47 @@ function triggerDownload(url) {
   document.body.removeChild(a);
 }
 
-async function startExport(v) {
-  try {
-    const res = await api(`/api/backups/${v.id}/export`, { method: "POST" });
-    pendingExportJobs.add(res.job_id);
-    toast("Export wird vorbereitet - der Download startet automatisch, sobald die Datei fertig ist");
-    pollGlobalJobs();
-  } catch (err) { toast(err.message, "error"); }
+// "Komplett herunterladen": direct (passed straight through, starts at
+// once, nothing stored on the server) or prepared as a file first.
+function startExport(v) {
+  const overlay = h(`
+    <div class="modal-overlay">
+      <div class="modal" style="width:520px">
+        <h3>Komplett herunterladen</h3>
+        <p class="muted" style="margin-bottom:12px; font-size:13px;">Alles in einer Datei (Image, Einstellungen, Daten) - lässt sich auf jedem Backup Manager importieren.</p>
+        <div class="field">
+          <label><input type="radio" name="export-mode" value="direct" checked style="width:auto; margin-right:6px;" />
+          <strong>Direkt herunterladen</strong> <span class="muted">(empfohlen)</span></label>
+          <p class="muted" style="font-size:12px; margin:2px 0 0 22px;">Der Download startet sofort. Die Daten werden Stück für Stück vom Speicherziel geholt und gleich weitergereicht, auf diesem System bleibt nichts liegen. Die Gesamtgröße ist vorher nicht bekannt, und bricht die Verbindung ab, muss neu gestartet werden.</p>
+        </div>
+        <div class="field">
+          <label><input type="radio" name="export-mode" value="file" style="width:auto; margin-right:6px;" />
+          <strong>Erst als Datei vorbereiten</strong></label>
+          <p class="muted" style="font-size:12px; margin:2px 0 0 22px;">Die Datei wird zuerst hier zusammengebaut, danach startet der Download. Braucht so viel freien Platz wie die Sicherung groß ist; die Datei wird nach dem Download gelöscht, spätestens nach 24 Stunden. Gut für langsame oder wacklige Verbindungen.</p>
+        </div>
+        <div class="row-actions">
+          <button class="btn" id="cancel-btn">Abbrechen</button>
+          <button class="btn primary" id="confirm-btn">⬇ Herunterladen</button>
+        </div>
+      </div>
+    </div>`);
+  overlay.querySelector("#cancel-btn").addEventListener("click", () => overlay.remove());
+  overlay.querySelector("#confirm-btn").addEventListener("click", async () => {
+    const direct = overlay.querySelector('input[name="export-mode"]:checked').value === "direct";
+    overlay.remove();
+    try {
+      const res = await api(`/api/backups/${v.id}/export${direct ? "?direct=1" : ""}`, { method: "POST" });
+      if (direct) {
+        triggerDownload(res.download_url);
+        toast("Download gestartet - der Fortschritt steht in der Download-Leiste des Browsers");
+      } else {
+        pendingExportJobs.add(res.job_id);
+        toast("Export wird vorbereitet - der Download startet automatisch, sobald die Datei fertig ist");
+      }
+      pollGlobalJobs();
+    } catch (err) { toast(err.message, "error"); }
+  });
+  document.body.appendChild(overlay);
 }
 
 // Upload with a progress card in the job tray (step 1 of 3). Uses XHR because
