@@ -22,6 +22,9 @@ _job_logs: dict[str, deque] = {}
 
 # Finished jobs older than this are dropped from list_jobs() and cleaned up.
 FINISHED_JOB_TTL = 10 * 60  # 10 minutes
+# A cancelled job only stays long enough for the UI to show its toast, then
+# it disappears from the job list (the event log still has the entry).
+CANCELLED_JOB_TTL = 20
 
 
 @dataclass
@@ -234,7 +237,9 @@ def list_jobs(active_only: bool = False) -> list[Job]:
     with _lock:
         jobs = list(_jobs.values())
     terminal = {"success", "failed", "cancelled"}
-    jobs = [j for j in jobs if j.status not in terminal or (j.finished_at or 0) >= cutoff]
+    cancelled_cutoff = time.time() - CANCELLED_JOB_TTL
+    jobs = [j for j in jobs if j.status not in terminal
+            or (j.finished_at or 0) >= (cancelled_cutoff if j.status == "cancelled" else cutoff)]
     if active_only:
         jobs = [j for j in jobs if j.status == "running"]
     jobs.sort(key=lambda j: j.started_at, reverse=True)

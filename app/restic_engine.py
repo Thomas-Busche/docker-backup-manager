@@ -421,6 +421,17 @@ def _clear_foreign_locks(repo_url: str, env: dict, password: str, _log) -> None:
     logger.warning("Fremde Sperrdateien in %s entfernt", repo_url)
 
 
+def unlock_stale(repo_url: str, env: dict, password: str) -> None:
+    """`restic unlock` after a restic process of ours was killed (cancel):
+    removes only stale locks, i.e. the one the killed process left behind.
+    Best-effort."""
+    try:
+        subprocess.run([RESTIC_BIN, "-r", repo_url, "unlock"], capture_output=True,
+                       env=_full_env(env, password), timeout=120)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("restic unlock nach Abbruch fehlgeschlagen: %s", exc)
+
+
 # Seconds without any stdout output before the restic process is considered
 # hung and gets killed.  30 minutes is conservative enough for large volumes
 # on slow NAS links while still catching a silently stalled SMB connection.

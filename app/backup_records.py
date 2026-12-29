@@ -65,9 +65,13 @@ def effective_target_ids(results: list, target_ids: Optional[list[int]]) -> Opti
 
 def persist_result(db, result, backup_type: str, target_ids: Optional[list[int]], stream_target=None,
                    on_progress=None, keep_merged_incrementals: bool = True,
-                   delete_record: Optional[Callable] = None) -> BackupRecord:
+                   delete_record: Optional[Callable] = None) -> Optional[BackupRecord]:
     """Creates the record(s) for a finished backup run, uploads everything to
-    the storage targets and handles synthetic fulls. Returns the main record."""
+    the storage targets and handles synthetic fulls. Returns the main record,
+    or None for a cancelled run: the engine already removed what it wrote,
+    so there is nothing to list (a cancel leaves no trace in the catalog)."""
+    if getattr(result, "cancelled", False):
+        return None
     members = list(result.member_results or [])
     all_results = [result] + members
     ids = effective_target_ids(all_results, target_ids)

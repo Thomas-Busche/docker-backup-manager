@@ -113,6 +113,10 @@ class BackupResult:
     # any backup; if a plain (non-restic) streaming target was chosen, the
     # caller adds it to the upload targets instead.
     fallback_sync_target_id: Optional[int] = None
+    # Restic: where this run's snapshots went, so a group backup that is
+    # cancelled later can take back the members that already finished.
+    restic_repo_url: Optional[str] = None
+    restic_snapshot_ids: dict = field(default_factory=dict)
 
 
 def _timestamp() -> str:
@@ -534,14 +538,22 @@ def _backup_container(container_id_or_name: str, dest_root: Path = BACKUPS_DIR,
             # them, so its "neu" is far below its size. Say so in the log.
             _log("Hinweis: bereits hochgeladene Datenblöcke bleiben im Restic-Repository "
                  "und werden beim nächsten Lauf wiederverwendet (dessen \"neu\" fällt dann klein aus)")
-        if use_restic and restic_snapshot_ids and restic_repo_url and restic_password:
-            # Forget each partial snapshot so the restic repo doesn't accumulate orphaned data.
-            for sid in restic_snapshot_ids.values():
+        if use_restic and restic_repo_url:
+            # restic may have been killed: its lock file would stay in the repo
+            restic_engine.unlock_stale(restic_repo_url, restic_env, restic_password)
+            if restic_snapshot_ids and restic_password:
+                # Forget the volumes this run already finished, in one call and
+                # without prune (their data blocks are reused by the next run;
+                # a prune over SMB would hold the repo for a long time).
                 try:
-                    restic_engine.forget_snapshot(restic_repo_url, restic_env, restic_password, sid)
+                    restic_engine.forget_snapshots(restic_repo_url, restic_env, restic_password,
+                                                   list(restic_snapshot_ids.values()), prune=False)
                 except Exception:
-                    logger.exception("Partial restic snapshot cleanup failed for %s (snapshot %s)", name, sid)
-        elif stream_target and not use_restic:
+                    logger.exception("Partial restic snapshot cleanup failed for %s", name)
+            if stream_target is not None:
+                # First run of this container: drop the repo folder again
+                restic_engine.cleanup_restic_repo_for_container(name, stream_target)
+        if stream_target and not use_restic:
             # Plain-stream upload: delete the partial container dir from the remote target.
             try:
                 t_type, t_cfg, _ = stream_target
@@ -822,7 +834,9 @@ def _backup_container(container_id_or_name: str, dest_root: Path = BACKUPS_DIR,
                               chain_id=(chain_info or {}).get("id"),
                               depends_on=list((chain_info or {}).get("depends_on") or []),
                               data_as_of=meta["created_at"],
-                              fallback_sync_target_id=fallback_sync_target_id)
+                              fallback_sync_target_id=fallback_sync_target_id,
+                              restic_repo_url=restic_repo_url if use_restic else None,
+                              restic_snapshot_ids=dict(restic_snapshot_ids) if use_restic else {})
         if (chain_mode and level == chain.LEVEL_INCREMENTAL and synthetic_full_every
                 and chain_info["seq"] >= synthetic_full_every):
             result.synthetic, result.merged_keys = _make_synthetic_full(backup_dir, name, _log, should_cancel)
@@ -830,6 +844,7 @@ def _backup_container(container_id_or_name: str, dest_root: Path = BACKUPS_DIR,
     except BackupCancelled as exc:
         _log(f"Backup abgebrochen: {exc}")
         shutil.rmtree(backup_dir, ignore_errors=True)
+        _remove_empty_parents(backup_dir.parent, dest_root)
         _cleanup_remote_partial()
         return BackupResult(ok=False, name=name, path=backup_dir, error=str(exc), cancelled=True)
     except Exception as exc:  # noqa: BLE001
@@ -966,6 +981,22 @@ def backup_landscape(dest_root: Path = BACKUPS_DIR, project_filter: Optional[str
                     member_link["synthetic_path"] = str(result.synthetic.path)
                 (landscape_dir / (result.name + ".json")).write_text(json.dumps(member_link))
 
+        if cancelled:
+            # Cancelled = nothing of this run stays: take back the members that
+            # already finished and drop the group folder (no catalog entry).
+            on_progress(total, "Abgebrochen - räume auf …", total)
+            if on_log:
+                on_log("Gruppen-Backup abgebrochen - bereits gesicherte Container dieses Laufs werden entfernt")
+            for r in member_results:
+                discard_result(r, stream_target, on_log)
+            shutil.rmtree(landscape_dir, ignore_errors=True)
+            _remove_empty_parents(landscape_dir.parent, dest_root)
+            return BackupResult(
+                ok=False, name=landscape_name, path=landscape_dir, error="Backup abgebrochen",
+                containers=[], member_results=[], cancelled=True,
+                streamed_target_id=stream_target[2] if stream_target else None,
+            )
+
         meta = {
             "format_version": APP_BACKUP_FORMAT_VERSION,
             "backup_type": "landscape",
@@ -995,6 +1026,63 @@ def backup_landscape(dest_root: Path = BACKUPS_DIR, project_filter: Optional[str
         raise
     finally:
         netpulse.resume(group_pause)
+
+
+def _remove_empty_parents(d: Path, stop: Path) -> None:
+    """Removes now-empty folders up to (not including) stop, e.g. the
+    "_landscapes/<name>" folder a cancelled first run would leave behind."""
+    try:
+        stop = stop.resolve()
+        d = d.resolve()
+        while d != stop and stop in d.parents and d.is_dir() and not any(d.iterdir()):
+            d.rmdir()
+            d = d.parent
+    except OSError:
+        pass
+
+
+def discard_result(result: "BackupResult", stream_target: Optional[StreamTarget] = None,
+                   on_log: LogCallback = None) -> None:
+    """Takes back everything a finished container backup of this run wrote:
+    its restic snapshots or streamed files on the target, a synthetic full
+    created right after it and its local folder. Used when a group backup is
+    cancelled after some members already finished. Best-effort."""
+    if result is None or result.cancelled or not result.ok or not result.path:
+        return
+    name = result.name
+    if result.restic_repo_url:
+        if result.restic_snapshot_ids and stream_target is not None:
+            _forget_result_snapshots(result, stream_target)
+    elif stream_target is not None and result.streamed_target_id is not None:
+        try:
+            t_type, t_cfg, _tid = stream_target
+            storage_sync.delete_from_target(t_type, t_cfg, f"{sanitize_name(name)}/{Path(result.path).name}")
+        except Exception:  # noqa: BLE001
+            logger.exception("Gestreamte Daten von %s konnten nicht entfernt werden", name)
+    for p in ([result.synthetic.path] if result.synthetic is not None and result.synthetic.path else []) + [result.path]:
+        p = Path(p)
+        shutil.rmtree(p, ignore_errors=True)
+        _remove_empty_parents(p.parent, p.parent.parent)
+    if on_log:
+        on_log(f"Entfernt: {name}/{Path(result.path).name}")
+
+
+def _forget_result_snapshots(result: "BackupResult", stream_target: StreamTarget) -> None:
+    name = result.name
+    try:
+        t_type, t_cfg, _tid = stream_target
+        repo_url, env, smb_conf = restic_engine.repo_url_and_env(t_type, json.loads(t_cfg or "{}"), name)
+        try:
+            # No prune: the data blocks are reused by the next run, and a
+            # prune over SMB would hold the repo for a long time.
+            restic_engine.forget_snapshots(repo_url, env, restic_engine.get_password(),
+                                           list(result.restic_snapshot_ids.values()), prune=False)
+        finally:
+            if smb_conf:
+                restic_engine.rclone_backends.discard_conf(smb_conf)
+        restic_engine.cleanup_restic_repo_for_container(name, stream_target)
+    except Exception:  # noqa: BLE001
+        logger.exception("Restic-Snapshots von %s konnten nicht entfernt werden", name)
 
 
 def delete_backup(path: Path) -> None:
