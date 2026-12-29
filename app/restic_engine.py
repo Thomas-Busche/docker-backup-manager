@@ -6,8 +6,9 @@ konfiguriert ist – ersetzt das bisherige rohe Tar-Streaming durch ein restic-R
 auf dem Ziel, das deduplizierung, Inkrementalität und eingebaute Verschlüsselung
 liefert.
 
-Restic-Repo-Layout pro Container:
-  <target_root>/<container_name>/restic_repo/
+Restic-Repo-Layout pro Container (aufgeräumte Ablage, siehe target_layout.py;
+alte Ziele ohne den Ordner "Container/"):
+  <target_root>/Container/<container_name>/restic_repo/
       config
       data/
       index/
@@ -40,6 +41,15 @@ from app.config import BASE_DIR
 logger = logging.getLogger("dbm.restic_engine")
 
 RESTIC_BIN = "restic"
+
+# Target size of restic's pack files for new data. restic's default (16 MiB)
+# puts ~28,000 files into a 450 GB repo; 64 MiB means a quarter of that. Only
+# new packs get the size; restic needs pack size x (connections + 1) of temp
+# space while uploading (~384 MiB with the rclone backend's 5 connections).
+try:
+    PACK_SIZE_MIB = max(4, min(128, int(os.environ.get("DBM_RESTIC_PACK_SIZE", "64"))))
+except ValueError:
+    PACK_SIZE_MIB = 64
 
 
 def _fmtb(n: int) -> str:
@@ -152,18 +162,21 @@ def repo_url_and_env(
 
     Unterstützte Typen: local_path, smb, s3, rclone
     """
-    safe = _safe(container_name)
+    from app import target_layout
+    # Waits while the target's folders are being moved (old -> tidy layout)
+    target_layout.wait_ready(config)
+    folder = target_layout.container_parts(config, _safe(container_name))
     env: dict = {}
     smb_conf_path: Optional[str] = None
 
     if target_type == "local_path":
-        repo = str(Path(config["path"]) / safe / "restic_repo")
+        repo = str(Path(config["path"]).joinpath(*folder, "restic_repo"))
 
     elif target_type == "smb":
         # Users sometimes type Windows-style paths ("Backup\\Clients"); rclone needs "/".
         share = config["share"].replace("\\", "/").strip("/")
         base = config.get("base_path", "").replace("\\", "/").strip("/")
-        parts = [p for p in [share, base, safe, "restic_repo"] if p]
+        parts = [p for p in [share, base, *folder, "restic_repo"] if p]
         repo = "rclone:dbm_smb:" + "/".join(parts)
         smb_conf_path = _write_smb_rclone_conf(config)
         env["RCLONE_CONFIG"] = smb_conf_path
@@ -172,7 +185,7 @@ def repo_url_and_env(
         endpoint = config.get("endpoint_url", "").strip().rstrip("/")
         bucket = config["bucket"]
         prefix = config.get("prefix", "").strip("/")
-        base_parts = [p for p in [prefix, safe, "restic_repo"] if p]
+        base_parts = [p for p in [prefix, *folder, "restic_repo"] if p]
         if endpoint:
             repo = f"s3:{endpoint}/{bucket}/" + "/".join(base_parts)
             if config.get("region"):
@@ -189,7 +202,7 @@ def repo_url_and_env(
     elif target_type == "rclone":
         remote = config["remote"]
         remote_path = config.get("remote_path", "").strip("/")
-        base_parts = [p for p in [remote_path, safe, "restic_repo"] if p]
+        base_parts = [p for p in [remote_path, *folder, "restic_repo"] if p]
         repo = f"rclone:{remote}:" + "/".join(base_parts)
         # restic spawns rclone itself; without this it looks for
         # ~/.config/rclone/rclone.conf and can't find the configured remote.
@@ -201,7 +214,7 @@ def repo_url_and_env(
         # talks to them through rclone with a generated temp rclone.conf,
         # which the caller removes afterwards (same contract as for SMB).
         smb_conf_path, rclone_config = rclone_backends.write_conf(target_type, config)
-        base_parts = [p for p in [rclone_config["remote_path"], safe, "restic_repo"] if p]
+        base_parts = [p for p in [rclone_config["remote_path"], *folder, "restic_repo"] if p]
         repo = f"rclone:{rclone_config['remote']}:" + "/".join(base_parts)
         env["RCLONE_CONFIG"] = smb_conf_path
 
@@ -475,7 +488,8 @@ def backup_volume_from_stream(
     proc = subprocess.Popen(
         [
             RESTIC_BIN, "-r", repo_url,
-            "backup", "--retry-lock", RETRY_LOCK, "--stdin", "--stdin-filename", "data.tar",
+            "backup", "--retry-lock", RETRY_LOCK, "--pack-size", str(PACK_SIZE_MIB),
+            "--stdin", "--stdin-filename", "data.tar",
             "--tag", tag, "--json",
         ],
         stdin=subprocess.PIPE,
@@ -869,7 +883,9 @@ def maybe_forget_restic(backup_path: Path, stream_target: Optional[tuple]) -> No
     target_config = json.loads(target_config_json or "{}")
     container_name = meta.get("container_name", "")
     password = get_password()
-    _, env, smb_conf_path = repo_url_and_env(target_type, target_config, container_name)
+    # The repo's current location, not the one stored at backup time: the
+    # target's folders may have been tidied up since (target_layout.py)
+    repo_url, env, smb_conf_path = repo_url_and_env(target_type, target_config, container_name)
     try:
         try:
             forget_snapshots(repo_url, env, password, list(snapshot_ids.values()))

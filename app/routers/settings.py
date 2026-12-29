@@ -16,7 +16,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app import encryption, oauth_storage, rclone_backends, storage_sync
+from app import encryption, oauth_storage, rclone_backends, storage_sync, target_layout
 from app.auth import get_admin_user, get_current_user
 from app.config import APP_VERSION, BACKUPS_DIR, DEFAULT_RETENTION_COUNT, DEFAULT_RETENTION_DAYS, GITHUB_REPO, SESSION_MAX_AGE, TZ_ERROR, TZ_NAME
 from app.database import get_db
@@ -260,6 +260,21 @@ def _target_config_for_response(target_type: str, config: dict) -> dict:
     return config
 
 
+def _without_layout_state(config: dict) -> dict:
+    return {k: v for k, v in (config or {}).items() if k not in target_layout.STATE_KEYS}
+
+
+def _layout_info(target_type: str, config: dict) -> dict:
+    mig = config.get("layout_migration") or {}
+    return {
+        "layout": target_layout.layout_of(config),
+        "can_move": target_type in target_layout.movable_types(),
+        "moving": bool(mig) and mig.get("state") != "error",
+        "move_error": mig.get("error") if mig.get("state") == "error" else None,
+        "move_to": mig.get("to"),
+    }
+
+
 @router.get("/storage-targets/{target_id}/space")
 def get_target_space(target_id: int, db: Session = Depends(get_db), user: User = Depends(get_admin_user)):
     """Returns free/used/total bytes for a storage target. Not all types are supported."""
@@ -281,6 +296,7 @@ def list_targets(db: Session = Depends(get_db), user: User = Depends(get_admin_u
             "config": _target_config_for_response(t.type, json.loads(t.config_json)),
             "enabled": t.enabled, "last_sync_at": t.last_sync_at.isoformat() + "Z" if t.last_sync_at else None,
             "last_sync_status": t.last_sync_status, "last_sync_error": t.last_sync_error,
+            "layout": _layout_info(t.type, json.loads(t.config_json)),
         } for t in rows
     ]}
 
@@ -290,15 +306,22 @@ def create_target(payload: StorageTargetPayload, db: Session = Depends(get_db),
                    user: User = Depends(get_admin_user)):
     if payload.type not in VALID_TARGET_TYPES:
         raise HTTPException(400, "Invalid target type")
-    config = payload.config
+    config = _without_layout_state(payload.config)
     if payload.type == "dropbox":
         config = _resolve_dropbox_sign_in(config)
+    # New targets get the tidy folder layout - unless the folder already holds
+    # backups in the old one (a new install pointed at the old NAS)
+    config["layout"] = target_layout.initial_layout(payload.type, config)
     target = StorageTarget(
         name=payload.name, type=payload.type, config_json=json.dumps(config), enabled=payload.enabled,
     )
     db.add(target)
     db.commit()
     db.refresh(target)
+    target_layout.register(config)
+    if config["layout"] == target_layout.LAYOUT_TIDY:
+        threading.Thread(target=target_layout.write_readme, args=(payload.type, dict(config)),
+                         daemon=True, name="layout-readme").start()
     return {"id": target.id}
 
 
@@ -310,9 +333,10 @@ def update_target(target_id: int, payload: StorageTargetPayload, db: Session = D
         raise HTTPException(404, "Storage target not found")
     if payload.type not in VALID_TARGET_TYPES:
         raise HTTPException(400, "Invalid target type")
-    config = payload.config
+    stored_config = json.loads(target.config_json)
+    config = _without_layout_state(payload.config)
     if target.type == payload.type:
-        config = _merge_secrets(payload.type, json.loads(target.config_json), config)
+        config = _merge_secrets(payload.type, stored_config, config)
     if payload.type == "dropbox":
         config = _resolve_dropbox_sign_in(config)
     if target.type in ("google_drive", "onedrive") and target.type == payload.type:
@@ -321,12 +345,25 @@ def update_target(target_id: int, payload: StorageTargetPayload, db: Session = D
         # it. Only folder_path (and similar non-secret fields) come from the
         # client for these types - keep the stored refresh_token/account.
         stored = json.loads(target.config_json)
-        config = {**stored, **{k: v for k, v in payload.config.items() if k != "refresh_token"}}
+        config = {**stored, **{k: v for k, v in _without_layout_state(payload.config).items()
+                               if k != "refresh_token"}}
+    if target.type == payload.type:
+        if target_layout.busy_message(stored_config):
+            raise HTTPException(409, target_layout.busy_message(stored_config))
+        # The folder layout is the server's to track, never the form's
+        for key in target_layout.STATE_KEYS:
+            if key in stored_config:
+                config[key] = stored_config[key]
+            else:
+                config.pop(key, None)
+    else:
+        config["layout"] = target_layout.initial_layout(payload.type, config)
     target.name = payload.name
     target.type = payload.type
     target.config_json = json.dumps(config)
     target.enabled = payload.enabled
     db.commit()
+    target_layout.register(config)
     return {"ok": True}
 
 
@@ -441,10 +478,21 @@ def import_catalog_from_target(target_id: int, db: Session = Depends(get_db), us
     target = db.query(StorageTarget).filter(StorageTarget.id == target_id).first()
     if not target:
         raise HTTPException(404, "Storage target not found")
+    config = json.loads(target.config_json or "{}")
+    if target_layout.busy_message(config):
+        raise HTTPException(409, target_layout.busy_message(config))
     try:
         found = storage_sync.list_backups_on_target(target.type, target.config_json)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(400, f"Speicherziel konnte nicht durchsucht werden: {exc}")
+    # The catalog import finds backups in both layouts; make sure the target's
+    # setting matches where they really are, or restores would look elsewhere
+    if found:
+        actual = target_layout.detect_layout(target.type, config)
+        if actual and actual != target_layout.layout_of(config):
+            config["layout"] = actual
+            target.config_json = json.dumps(config)
+            target_layout.register(config)
 
     imported = 0
     skipped = 0
@@ -483,6 +531,29 @@ def import_catalog_from_target(target_id: int, db: Session = Depends(get_db), us
         imported += 1
     db.commit()
     return {"imported": imported, "skipped": skipped, "updated": updated, "found": len(found)}
+
+
+class LayoutMovePayload(BaseModel):
+    to: int = target_layout.LAYOUT_TIDY
+
+
+@router.post("/storage-targets/{target_id}/layout")
+def move_target_layout(target_id: int, payload: LayoutMovePayload, db: Session = Depends(get_db),
+                       user: User = Depends(get_admin_user)):
+    """Tidies up the folders on a target (to=2) or puts them back into the old
+    layout (to=1). Only renames folders; runs as a job. Also the way to finish
+    or take back a move that stopped with an error."""
+    target = db.query(StorageTarget).filter(StorageTarget.id == target_id).first()
+    if not target:
+        raise HTTPException(404, "Storage target not found")
+    config = json.loads(target.config_json or "{}")
+    try:
+        job_id = target_layout.start_move(target.id, target.type, config, target.name, payload.to)
+    except target_layout.TargetBusy as exc:
+        raise HTTPException(409, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"job_id": job_id}
 
 
 # ---------- Google Drive / OneDrive OAuth ----------
@@ -721,10 +792,20 @@ def import_config(payload: ImportConfigPayload, db: Session = Depends(get_db),
     name_to_target: dict[str, StorageTarget] = {}
     for td in data.get("storage_targets", []):
         existing = db.query(StorageTarget).filter(StorageTarget.name == td["name"]).first()
+        td_config = {k: v for k, v in (td.get("config") or {}).items() if k != "layout_migration"}
         if existing:
             if payload.overwrite:
+                stored = json.loads(existing.config_json or "{}")
+                if existing.type == td["type"] and "layout" in stored:
+                    # Where the backups really are on the target doesn't
+                    # change by importing an older config export
+                    td_config["layout"] = stored["layout"]
+                elif "layout" not in td_config:
+                    td_config["layout"] = (target_layout.detect_layout(td["type"], td_config)
+                                           or target_layout.LAYOUT_LEGACY)
                 existing.type = td["type"]
-                existing.config_json = json.dumps(td["config"])
+                existing.config_json = json.dumps(td_config)
+                target_layout.register(td_config)
                 existing.enabled = td.get("enabled", True)
                 name_to_target[td["name"]] = existing
                 imported["targets"] += 1
@@ -732,9 +813,15 @@ def import_config(payload: ImportConfigPayload, db: Session = Depends(get_db),
                 name_to_target[td["name"]] = existing
                 imported["skipped"] += 1
         else:
+            if "layout" not in td_config:
+                # Export from before v1.9.0: the target has the old layout
+                # unless it was tidied up since
+                td_config["layout"] = (target_layout.detect_layout(td["type"], td_config)
+                                       or target_layout.LAYOUT_LEGACY)
+            target_layout.register(td_config)
             t = StorageTarget(
                 name=td["name"], type=td["type"],
-                config_json=json.dumps(td["config"]),
+                config_json=json.dumps(td_config),
                 enabled=td.get("enabled", True),
             )
             db.add(t)

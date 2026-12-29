@@ -233,3 +233,66 @@ def test_incremental_mode_on_a_restic_target(env, tmp_path):
         created["volumes"].append(f"{nn}_data")
         restore_engine.restore_container(r.path, new_name=nn, start=False, stream_target=target)
         assert _fp_volume(client, f"{nn}_data") == fp
+
+
+def test_restic_target_tidied_up_between_backups(env, tmp_path):
+    """Thomas' case: an existing restic target in the old layout gets tidied
+    up (Container/, Gruppen/) between two backups. The next backup continues
+    the same repo at its new place (incremental, nothing re-uploaded), every
+    version restores, and deleting the first one forgets its snapshots via
+    the new place although its meta.json still has the old repo URL."""
+    from app import backup_engine, chain, restic_engine, restore_engine, storage_sync
+    from app import target_layout as tl
+    from app.config import BACKUPS_DIR
+    from app.routers import backups as backups_router
+    if not restic_engine.is_available():
+        pytest.skip("restic not installed")
+    client, c, name, vol, bind_dir, cfg, created = env
+    nas = tmp_path / "nas"
+    config = {"path": str(nas)}
+    tl.register(config)
+    target = ("local_path", json.dumps(config), 7)
+
+    _sh(c, STEPS[0])
+    first = backup_engine.backup_container(name, BACKUPS_DIR, stream_target=target, backup_mode="incremental")
+    assert first.ok, first.error
+    storage_sync.sync_to_target(first.path, "local_path", target[1])  # metadata copy, as after a real run
+    fp_first = _fp_volume(client, vol)
+    assert (nas / name / "restic_repo" / "config").exists()
+    old_url = chain.read_meta(first.path)["restic_repo_url"]
+
+    assert tl.move_folders("local_path", config, tl.LAYOUT_TIDY)
+    tl._set_live(config, layout=tl.LAYOUT_TIDY)
+    assert not (nas / name).exists()
+    assert (nas / "Container" / name / "restic_repo" / "config").exists()
+    assert (nas / "Container" / name / Path(first.path).name / "meta.json").exists()
+
+    _sh(c, STEPS[1])
+    second = backup_engine.backup_container(name, BACKUPS_DIR, stream_target=target, backup_mode="incremental")
+    assert second.ok, second.error
+    fp_second = _fp_volume(client, vol)
+    assert chain.read_meta(second.path)["restic_repo_url"] == str(nas / "Container" / name / "restic_repo")
+    assert not (nas / name).exists()  # nothing was written to the old place
+    # the repo was continued, not started again: the image wasn't uploaded a second time
+    assert second.added_bytes < first.added_bytes / 2, (second.added_bytes, first.added_bytes)
+
+    for i, (r, fp) in enumerate([(first, fp_first), (second, fp_second)]):
+        nn = f"{name}-tidy-{i}"
+        created["containers"].append(nn)
+        created["volumes"].append(f"{nn}_data")
+        restore_engine.restore_container(r.path, new_name=nn, start=False, stream_target=target)
+        assert _fp_volume(client, f"{nn}_data") == fp
+
+    # Delete the first version with what was stored at backup time (old URL)
+    meta = chain.read_meta(first.path)
+    assert meta["restic_repo_url"] == old_url != chain.read_meta(second.path)["restic_repo_url"]
+    task = {"path": str(first.path), "name": name, "backup_type": "container", "synced": [],
+            "stream": {"type": "local_path", "config_json": target[1], "id": 7, "name": "nas"},
+            "is_last": False, "backup_engine": "restic", "restic_repo_url": old_url,
+            "restic_snapshot_ids": meta["restic_snapshot_ids"]}
+    assert backups_router._run_remote_cleanup(task) == []
+    repo = str(nas / "Container" / name / "restic_repo")
+    left = restic_engine.missing_snapshots(repo, {}, restic_engine.get_password(),
+                                           list(meta["restic_snapshot_ids"].values()))
+    assert sorted(left) == sorted(meta["restic_snapshot_ids"].values())  # all forgotten
+    assert not (nas / "Container" / name / Path(first.path).name).exists()

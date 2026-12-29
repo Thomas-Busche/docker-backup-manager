@@ -432,6 +432,19 @@ def _backup_container(container_id_or_name: str, dest_root: Path = BACKUPS_DIR,
     ts = chain._timestamp_after(dest_root / sanitize_name(name))
     backup_dir = dest_root / sanitize_name(name) / ts
 
+    if stream_target is not None:
+        # The target's folders may be being tidied up right now (renames only,
+        # seconds to minutes): wait before touching the container or target.
+        from app import target_layout
+        try:
+            target_layout.wait_ready(json.loads(stream_target[1] or "{}"), should_cancel=should_cancel,
+                                     on_log=on_log)
+        except BackupCancelled as exc:
+            return BackupResult(ok=False, name=name, path=backup_dir, error=str(exc), cancelled=True)
+        except target_layout.TargetBusy as exc:
+            _log(f"FEHLER: {exc}")
+            return BackupResult(ok=False, name=name, path=backup_dir, error=str(exc))
+
     volume_mounts = [m for m in attrs.get("Mounts", []) if m.get("Type") == "volume"]
     bind_mounts = [
         m for m in attrs.get("Mounts", [])

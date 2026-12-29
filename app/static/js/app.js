@@ -144,7 +144,7 @@ function _jobStatusBadge(status) {
   return { cls: "failed", label: "fehlgeschlagen" };
 }
 
-const JOB_ICONS = { backup: "💾", import: "⬆", export: "⬇" };
+const JOB_ICONS = { backup: "💾", import: "⬆", export: "⬇", maintenance: "🧹" };
 
 // "Schritt 2/3" - plus the percentage when the step has a known byte size
 // (kept short: on phones this is the only line of a collapsed card).
@@ -2412,8 +2412,22 @@ async function settingsPage() {
   };
   if (!targetsData.targets.length) tbody.appendChild(h(`<tr><td colspan="5"><div class="empty-state">Keine externen Ziele konfiguriert</div></td></tr>`));
   targetsData.targets.forEach((t) => {
+    const lay = t.layout || {};
+    let layoutBadge = "";
+    let layoutButtons = "";
+    if (lay.move_error) {
+      layoutBadge = ` <span class="badge failed" title="${escHtml(lay.move_error)}">Aufräumen unterbrochen</span>`;
+      layoutButtons = '<button class="btn layout-btn" data-to="2">Aufräumen fortsetzen</button>'
+        + '<button class="btn layout-btn" data-to="1">Alte Ablage wiederherstellen</button>';
+    } else if (lay.moving) {
+      layoutBadge = ' <span class="badge neutral">Ablage wird aufgeräumt …</span>';
+    } else if (lay.layout === 2) {
+      layoutBadge = ' <span class="badge ok" title="Ordner Container/ und Gruppen/ plus LIESMICH.txt auf dem Ziel">Ablage aufgeräumt</span>';
+    } else if (lay.can_move) {
+      layoutButtons = '<button class="btn layout-btn" data-to="2" title="Ordnet die Sicherungen auf dem Ziel in Container/ und Gruppen/ - nur Umbenennen, nichts wird neu hochgeladen">Ablage aufräumen</button>';
+    }
     const row = h(`<tr>
-      <td>${t.name}${t.enabled ? "" : ' <span class="badge neutral">deaktiviert</span>'}</td>
+      <td>${t.name}${t.enabled ? "" : ' <span class="badge neutral">deaktiviert</span>'}${layoutBadge}</td>
       <td>${typeLabels[t.type] || t.type}</td>
       <td>${t.last_sync_status ? `<span class="badge ${t.last_sync_status === "ok" ? "ok" : "failed"}">${t.last_sync_status}</span>` : '<span class="badge neutral">noch nicht synchronisiert</span>'}</td>
       <td>${fmtDate(t.last_sync_at)}</td>
@@ -2421,6 +2435,7 @@ async function settingsPage() {
         <button class="btn edit-btn">Bearbeiten</button>
         <button class="btn test-btn">Testen</button>
         ${STREAMABLE_TARGET_TYPES.includes(t.type) ? '<button class="btn import-btn">Katalog importieren</button>' : ""}
+        ${layoutButtons}
         <button class="btn danger del-btn">Löschen</button>
       </td>
     </tr>`);
@@ -2442,6 +2457,22 @@ async function settingsPage() {
       importBtn.disabled = false;
       importBtn.textContent = "Katalog importieren";
     });
+    row.querySelectorAll(".layout-btn").forEach((btn) => btn.addEventListener("click", async () => {
+      const to = Number(btn.dataset.to);
+      const question = to === 2
+        ? `Ablage auf "${t.name}" aufräumen?\n\nDie Ordner der Sicherungen werden in "Container/" und "Gruppen/" verschoben, dazu kommt eine LIESMICH.txt. `
+          + "Es werden nur Ordner umbenannt, keine Daten kopiert oder neu hochgeladen. "
+          + "Andere Ordner auf dem Ziel bleiben, wo sie sind.\n\n"
+          + "Bei einem Abbruch wird alles zurückgestellt, nach einem Neustart läuft es weiter. Währenddessen warten neue Sicherungen."
+        : `Alte Ablage auf "${t.name}" wiederherstellen?\n\nDie Ordner werden wieder direkt in den Zielordner verschoben.`;
+      if (!confirm(question)) return;
+      btn.disabled = true;
+      try {
+        await api(`/api/settings/storage-targets/${t.id}/layout`, { method: "POST", body: JSON.stringify({ to }) });
+        toast(to === 2 ? "Ablage wird aufgeräumt" : "Alte Ablage wird wiederhergestellt");
+        navigate("settings");
+      } catch (e) { toast(e.message, "error"); btn.disabled = false; }
+    }));
     row.querySelector(".del-btn").addEventListener("click", async () => {
       if (!confirm(`Speicherziel "${t.name}" löschen?`)) return;
       await api(`/api/settings/storage-targets/${t.id}`, { method: "DELETE" });

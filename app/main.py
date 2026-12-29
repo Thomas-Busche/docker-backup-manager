@@ -79,9 +79,20 @@ def _cleanup_temp_leftovers() -> None:
     threading.Thread(target=_run, daemon=True, name="cleanup-temp").start()
 
 
+def _load_target_layouts() -> None:
+    """Folder layout of every storage target; finishes a move of a target's
+    folders (Ablage aufräumen) that was running when the app stopped."""
+    from app import target_layout
+    try:
+        target_layout.load_and_resume()
+    except Exception:  # noqa: BLE001
+        logging.getLogger("dbm").exception("Ablage der Speicherziele nicht geladen")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
+    _load_target_layouts()
     _cleanup_temp_leftovers()
     _cleanup_interrupted_backups()
     scheduler.start()
