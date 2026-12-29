@@ -30,9 +30,40 @@ _dbm_logger.propagate = False
 
 STATIC_DIR = Path(__file__).parent / "static"
 
+def _cleanup_interrupted_backups() -> None:
+    """Leftovers of a backup that was running when the app stopped. The folders
+    are listed now (before the scheduler can start a new run); removing them,
+    which may mean forgetting restic snapshots on the NAS, runs in background."""
+    import threading
+    from app import backup_engine, event_log, storage_sync
+    from app.config import BACKUPS_DIR
+    from app.database import SessionLocal
+    from app.models import BackupRecord
+
+    dirs = backup_engine.find_interrupted_runs(BACKUPS_DIR)
+    if not dirs:
+        return
+
+    def _run():
+        db = SessionLocal()
+        try:
+            known = {p for (p,) in db.query(BackupRecord.path).all()}
+            removed = backup_engine.cleanup_interrupted_runs(
+                BACKUPS_DIR, dirs, known, lambda tid: storage_sync.resolve_stream_target(db, tid))
+            if removed:
+                event_log.log_event("backup", f"{len(removed)} Rest(e) unterbrochener Backups entfernt")
+        except Exception:  # noqa: BLE001
+            logging.getLogger("dbm").exception("Aufräumen unterbrochener Backups fehlgeschlagen")
+        finally:
+            db.close()
+
+    threading.Thread(target=_run, daemon=True, name="cleanup-interrupted").start()
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
+    _cleanup_interrupted_backups()
     scheduler.start()
     try:
         yield
