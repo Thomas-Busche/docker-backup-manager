@@ -60,11 +60,8 @@ def _never_cancel() -> bool:
     return False
 
 
-class BackupCancelled(Exception):
-    """Raised (cooperatively - nothing preemptively interrupts a thread) when
-    should_cancel() reports the user asked to stop. Caught by backup_container
-    so it can clean up the partial directory exactly like any other failure,
-    but tag the result as cancelled rather than failed."""
+# Defined in restic_engine so a cancel inside restic is the same exception
+BackupCancelled = restic_engine.BackupCancelled
 
 
 def _check_cancel(should_cancel: ShouldCancel, what: str) -> None:
@@ -234,6 +231,7 @@ def iter_volume_tar_chunks(volume_name: str, should_cancel: ShouldCancel = _neve
     )
     _CHECK_INTERVAL = 1024 * 1024
     pending = 0
+    stream = None
     try:
         stream = client.api.attach(container.id, stdout=True, stderr=False, stream=True, logs=False)
         container.start()
@@ -256,6 +254,15 @@ def iter_volume_tar_chunks(volume_name: str, should_cancel: ShouldCancel = _neve
         if status != 0:
             raise RuntimeError(f"Volume archive helper container for '{volume_name}' exited with status {status}")
     finally:
+        # Close our end of the attach stream first: on a cancel the tar is
+        # still writing, and with nobody reading the stream Docker can't
+        # finish the container - the remove below then blocks until the
+        # client timeout (several minutes, the job hangs at "wird abgebrochen").
+        if stream is not None and hasattr(stream, "close"):
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
         try:
             container.remove(force=True)
         except Exception:  # noqa: BLE001
@@ -564,6 +571,7 @@ def _backup_container(container_id_or_name: str, dest_root: Path = BACKUPS_DIR,
     try:
         _check_cancel(should_cancel, "before start")
         backup_dir.mkdir(parents=True, exist_ok=False)
+        _mark_in_progress(backup_dir)
 
         step = 1
         on_progress(step, f"Reading configuration for {name}", total_steps)
@@ -810,6 +818,7 @@ def _backup_container(container_id_or_name: str, dest_root: Path = BACKUPS_DIR,
             }
             meta["checksums"] = chain.compute_checksums(backup_dir)
         (backup_dir / "meta.json").write_text(json.dumps(meta, indent=2))
+        _clear_in_progress(backup_dir)
 
         if encrypt:
             step += 1
@@ -939,6 +948,7 @@ def backup_landscape(dest_root: Path = BACKUPS_DIR, project_filter: Optional[str
     landscape_name = label or project_filter or name_contains or "landscape"
     landscape_dir = dest_root / "_landscapes" / sanitize_name(landscape_name) / ts
     landscape_dir.mkdir(parents=True, exist_ok=True)
+    _mark_in_progress(landscape_dir)
 
     chain_kwargs = ({"backup_mode": backup_mode, "synthetic_full_every": synthetic_full_every}
                     if backup_mode != "full" else {})
@@ -1006,6 +1016,7 @@ def backup_landscape(dest_root: Path = BACKUPS_DIR, project_filter: Optional[str
             "errors": errors,
         }
         (landscape_dir / "meta.json").write_text(json.dumps(meta, indent=2))
+        _clear_in_progress(landscape_dir)
 
         if not cancelled and encryption.is_enabled():
             encryption.encrypt_directory_in_place(landscape_dir)
@@ -1026,6 +1037,89 @@ def backup_landscape(dest_root: Path = BACKUPS_DIR, project_filter: Optional[str
         raise
     finally:
         netpulse.resume(group_pause)
+
+
+IN_PROGRESS_MARKER = ".dbm-in-progress"
+
+
+def _mark_in_progress(d: Path) -> None:
+    """Marks a backup folder as "being written". It is removed once the run
+    finished; a folder that still has it after a restart of the app is the
+    rest of an interrupted run (see cleanup_interrupted_runs)."""
+    try:
+        (d / IN_PROGRESS_MARKER).write_text(utcnow().isoformat() + "Z")
+    except OSError:
+        logger.warning("Markierung in %s konnte nicht geschrieben werden", d)
+
+
+def _clear_in_progress(d: Path) -> None:
+    try:
+        (d / IN_PROGRESS_MARKER).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _result_from_folder(d: Path) -> "BackupResult":
+    """A finished container backup folder as a BackupResult, enough for
+    discard_result (its restic snapshots come from an unencrypted meta.json)."""
+    meta = {}
+    try:
+        meta = json.loads((d / "meta.json").read_text())
+    except Exception:  # noqa: BLE001
+        pass
+    return BackupResult(ok=True, name=meta.get("container_name") or d.parent.name, path=d,
+                        streamed_target_id=meta.get("streamed_target_id"),
+                        restic_repo_url=meta.get("restic_repo_url") if meta.get("backup_engine") == "restic" else None,
+                        restic_snapshot_ids=dict(meta.get("restic_snapshot_ids") or {}))
+
+
+def find_interrupted_runs(dest_root: Path) -> list[Path]:
+    """Folders still marked "in progress". Call at startup before any backup
+    can start, so a run of this process is never mistaken for a leftover."""
+    if not dest_root.exists():
+        return []
+    markers = list(dest_root.glob(f"_landscapes/*/*/{IN_PROGRESS_MARKER}"))
+    markers += [m for m in dest_root.glob(f"*/*/{IN_PROGRESS_MARKER}") if m.parts[-3] != "_landscapes"]
+    return [m.parent for m in markers]
+
+
+def cleanup_interrupted_runs(dest_root: Path, dirs: list[Path], known_paths: set,
+                             resolve_target: Callable[[Optional[int]], Optional[StreamTarget]] = lambda _id: None
+                             ) -> list[str]:
+    """Removes what a backup run left behind when the app was stopped or
+    restarted in the middle of it (e.g. to get out of a hanging cancel): the
+    folders from find_interrupted_runs, plus - for a group backup - the
+    members it had already finished (and their restic snapshots). Folders
+    the catalog knows are never touched. Returns the removed folders."""
+    removed = []
+    known = {str(Path(p)) for p in known_paths}
+    for d in dirs:
+        if str(d) in known or not (d / IN_PROGRESS_MARKER).exists():
+            continue
+        if d.parent.parent.name == "_landscapes":
+            for link in d.glob("*.json"):
+                if link.name == "meta.json":
+                    continue
+                try:
+                    info = json.loads(link.read_text())
+                    member = Path(info["backup_path"])
+                except Exception:  # noqa: BLE001
+                    continue
+                if str(member) in known or not member.exists():
+                    continue
+                if dest_root.resolve() not in member.resolve().parents:
+                    continue
+                r = _result_from_folder(member)
+                if info.get("synthetic_path"):
+                    r.synthetic = BackupResult(ok=True, name=r.name, path=Path(info["synthetic_path"]))
+                discard_result(r, resolve_target(r.streamed_target_id))
+                removed.append(str(member))
+        shutil.rmtree(d, ignore_errors=True)
+        _remove_empty_parents(d.parent, dest_root)
+        removed.append(str(d))
+    for p in removed:
+        logger.info("Rest eines unterbrochenen Backups entfernt: %s", p)
+    return removed
 
 
 def _remove_empty_parents(d: Path, stop: Path) -> None:

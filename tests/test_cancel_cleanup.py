@@ -170,3 +170,101 @@ def test_unlock_stale_removes_the_lock_of_a_killed_restic(tmp_path):
     p.wait()
     restic_engine.unlock_stale(repo, {}, "pw")
     assert not any(locks.iterdir())
+
+
+# --- Cancel during a restic bind-mount backup (hung at "wird abgebrochen") ---
+
+def test_restic_cancel_is_a_real_cancel_not_a_skippable_error():
+    assert restic_engine.BackupCancelled is backup_engine.BackupCancelled
+    assert not issubclass(backup_engine.BackupCancelled, RuntimeError)
+
+
+@needs_restic
+def test_restic_cancel_raises_cancel_and_stops_the_data_source(tmp_path):
+    repo = str(tmp_path / "repo")
+    restic_engine.init_repo_if_needed(repo, {}, "pw")
+    closed = []
+    sent = []
+
+    def source():
+        try:
+            while True:
+                sent.append(1)
+                yield os.urandom(64 * 1024)
+        finally:
+            closed.append(True)
+
+    with pytest.raises(backup_engine.BackupCancelled):
+        restic_engine.backup_volume_from_stream(source(), repo, {}, "pw", "c/bind_volume1",
+                                                should_cancel=lambda: len(sent) > 3)
+    assert closed == [True]  # helper container is stopped right away, not on GC
+
+
+def test_volume_stream_is_closed_before_the_helper_container_is_removed(monkeypatch):
+    order = []
+
+    class Stream:
+        def __iter__(self):
+            for _ in range(100):
+                yield b"x" * (512 * 1024)
+
+        def close(self):
+            order.append("stream.close")
+
+    client = MagicMock()
+    client.api.attach.return_value = Stream()
+    container = MagicMock()
+    container.remove.side_effect = lambda **kw: order.append("container.remove")
+    client.containers.create.return_value = container
+    monkeypatch.setattr(backup_engine, "get_client", lambda: client)
+    monkeypatch.setattr(backup_engine, "_ensure_helper_image", lambda c: None)
+
+    gen = backup_engine.iter_volume_tar_chunks("/volume1", compress=False)
+    next(gen)
+    gen.close()  # what a cancel in restic does
+    assert order == ["stream.close", "container.remove"]
+
+
+# --- Leftovers after the app was restarted in the middle of a backup ---
+
+def _run_folder(root, *parts, finished=False, meta=None):
+    d = root.joinpath(*parts)
+    d.mkdir(parents=True)
+    if meta is not None:
+        (d / "meta.json").write_text(json.dumps(meta))
+    if not finished:
+        backup_engine._mark_in_progress(d)
+    return d
+
+
+def test_restart_cleanup_removes_an_interrupted_group_run_with_its_finished_members(tmp_path):
+    old_member = _run_folder(tmp_path, "nc-db", "20250101T000000Z", finished=True, meta={})
+    done_member = _run_folder(tmp_path, "nc-db", "20261229T090000Z", finished=True, meta={})
+    running_member = _run_folder(tmp_path, "nc-app", "20261229T091000Z")
+    group = _run_folder(tmp_path, "_landscapes", "Nextcloud", "20261229T090000Z")
+    (group / "nc-db.json").write_text(json.dumps({"container_name": "nc-db", "backup_path": str(done_member)}))
+
+    dirs = backup_engine.find_interrupted_runs(tmp_path)
+    assert set(dirs) == {running_member, group}
+    removed = backup_engine.cleanup_interrupted_runs(tmp_path, dirs, known_paths={str(old_member)})
+
+    assert set(removed) == {str(done_member), str(running_member), str(group)}
+    assert old_member.exists()
+    assert not (tmp_path / "_landscapes").exists() and not (tmp_path / "nc-app").exists()
+
+
+def test_restart_cleanup_never_touches_catalogued_or_finished_backups(tmp_path):
+    finished = _run_folder(tmp_path, "npm", "20261229T080000Z", finished=True, meta={})
+    odd = _run_folder(tmp_path, "npm", "20261229T081000Z")  # marker, but in the catalog
+    dirs = backup_engine.find_interrupted_runs(tmp_path)
+    assert dirs == [odd]
+    assert backup_engine.cleanup_interrupted_runs(tmp_path, dirs, known_paths={str(odd)}) == []
+    assert finished.exists() and odd.exists()
+
+
+def test_finished_backup_has_no_in_progress_marker(tmp_path, monkeypatch):
+    d = tmp_path / "app" / "x"
+    d.mkdir(parents=True)
+    backup_engine._mark_in_progress(d)
+    backup_engine._clear_in_progress(d)
+    assert backup_engine.find_interrupted_runs(tmp_path) == []

@@ -438,6 +438,13 @@ def unlock_stale(repo_url: str, env: dict, password: str) -> None:
 _RESTIC_HANG_TIMEOUT = 30 * 60
 
 
+class BackupCancelled(Exception):
+    """Raised (cooperatively - nothing preemptively interrupts a thread) when
+    should_cancel() reports the user asked to stop. Lives here so restic's own
+    cancel is the same exception backup_engine handles as a cancel, not as an
+    error (a bind mount error is skipped - a cancel must stop the backup)."""
+
+
 def backup_volume_from_stream(
     chunks: Iterator[bytes],
     repo_url: str,
@@ -531,7 +538,7 @@ def backup_volume_from_stream(
         for chunk in chunks:
             if should_cancel and should_cancel():
                 proc.kill()
-                raise RuntimeError("Backup abgebrochen")
+                raise BackupCancelled("Backup abgebrochen")
             proc.stdin.write(chunk)
             if on_bytes:
                 pending += len(chunk)
@@ -571,6 +578,14 @@ def backup_volume_from_stream(
         stop_monitor.set()
         if monitor_thread is not None:
             monitor_thread.join(timeout=2)
+        # Stop the data source right away (e.g. the helper container that
+        # tars a bind mount) instead of whenever it gets garbage-collected
+        close = getattr(chunks, "close", None)
+        if close is not None:
+            try:
+                close()
+            except Exception:  # noqa: BLE001
+                logger.warning("Datenquelle ließ sich nicht schließen", exc_info=True)
 
     # Wait for restic to finish.  Poll in 5 s intervals so we can respond to
     # cancellation requests and detect a hung process without blocking forever.
@@ -582,7 +597,7 @@ def backup_volume_from_stream(
             if should_cancel and should_cancel():
                 _log("Backup wird abgebrochen — restic wird beendet …")
                 proc.kill()
-                raise RuntimeError("Backup abgebrochen")
+                raise BackupCancelled("Backup abgebrochen")
             idle = time.monotonic() - last_output_at[0]
             if idle > _RESTIC_HANG_TIMEOUT:
                 _log(

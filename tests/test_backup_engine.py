@@ -188,6 +188,7 @@ def test_backup_container_stops_and_restarts_running_container_when_opted_in(tmp
     result = backup_engine.backup_container("postgres", dest_root=tmp_path, stop_container=True)
 
     assert result.ok is True
+    assert backup_engine.find_interrupted_runs(tmp_path) == []  # finished -> no in-progress marker
     container.stop.assert_called_once()
     container.start.assert_called_once()
 
