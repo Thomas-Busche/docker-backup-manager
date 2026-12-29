@@ -117,27 +117,45 @@ app.mount("/assets", StaticFiles(directory=STATIC_DIR), name="assets")
 _UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
-@app.middleware("http")
-async def security_and_cache_headers(request, call_next):
-    # CSRF: the session cookie is SameSite=Lax, which still lets *same-site*
-    # pages (e.g. another web app on the same NAS, different port) send it
-    # along. Browsers label every request with Sec-Fetch-Site; anything that
-    # changes state must come from this app's own origin. Requests without
-    # the header (curl, scripts, old browsers) are not affected.
-    if (request.url.path.startswith("/api/") and request.method in _UNSAFE_METHODS
-            and request.headers.get("sec-fetch-site") in ("cross-site", "same-site")):
-        return JSONResponse({"detail": "Cross-site request blocked"}, status_code=403)
+class SecurityAndCacheHeaders:
+    """Plain ASGI middleware (not @app.middleware("http"), whose wrapper ends
+    a streamed response cleanly even when the app fails in the middle of it -
+    then a broken "Komplett herunterladen" would look finished in the
+    browser instead of failed)."""
 
-    response = await call_next(request)
-    if not request.url.path.startswith("/api/"):
-        # Nach einem Update sofort die neue Oberfläche: der Browser fragt jedes Mal kurz nach (sonst 304)
-        response.headers.setdefault("Cache-Control", "no-cache")
-    else:
-        response.headers.setdefault("Cache-Control", "no-store")
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    response.headers.setdefault("X-Frame-Options", "DENY")
-    response.headers.setdefault("Referrer-Policy", "same-origin")
-    return response
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        path = scope.get("path", "")
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}
+        # CSRF: the session cookie is SameSite=Lax, which still lets *same-site*
+        # pages (e.g. another web app on the same NAS, different port) send it
+        # along. Browsers label every request with Sec-Fetch-Site; anything that
+        # changes state must come from this app's own origin. Requests without
+        # the header (curl, scripts, old browsers) are not affected.
+        if (path.startswith("/api/") and scope.get("method") in _UNSAFE_METHODS
+                and headers.get("sec-fetch-site") in ("cross-site", "same-site")):
+            return await JSONResponse({"detail": "Cross-site request blocked"}, status_code=403)(scope, receive, send)
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                raw = list(message.get("headers") or [])
+                present = {k.decode("latin-1").lower() for k, _ in raw}
+                # Nach einem Update sofort die neue Oberfläche: der Browser fragt jedes Mal kurz nach (sonst 304)
+                extra = {"cache-control": "no-store" if path.startswith("/api/") else "no-cache",
+                         "x-content-type-options": "nosniff", "x-frame-options": "DENY",
+                         "referrer-policy": "same-origin"}
+                raw += [(k.encode(), v.encode()) for k, v in extra.items() if k not in present]
+                message = {**message, "headers": raw}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+app.add_middleware(SecurityAndCacheHeaders)
 
 
 @app.get("/healthz")

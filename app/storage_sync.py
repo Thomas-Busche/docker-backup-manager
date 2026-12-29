@@ -30,6 +30,7 @@ Supported target types:
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
 from app.clock import utcnow
 import json
@@ -37,6 +38,7 @@ import logging
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 from pathlib import Path, PurePosixPath
 from typing import Optional
@@ -1071,6 +1073,98 @@ def list_backups_on_target(target_type: str, config_json: str) -> list[dict]:
         )
     config = json.loads(config_json or "{}")
     return handler(config)
+
+
+# ---------- reading a single file as a stream (no local copy) ----------
+
+class _ProcReader:
+    """stdout of a subprocess as a readable file; close() stops the process
+    and raises if it failed before all data was read."""
+
+    def __init__(self, cmd: list, what: str):
+        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self._err: list = []
+        self._t = threading.Thread(target=lambda: self._err.append(self._proc.stderr.read()), daemon=True)
+        self._t.start()
+        self._what = what
+        self._eof = False
+
+    def read(self, size: int = -1) -> bytes:
+        data = self._proc.stdout.read(size)
+        if not data:
+            self._eof = True
+        return data
+
+    def close(self) -> None:
+        if not self._eof:
+            self._proc.kill()
+        code = self._proc.wait()
+        self._t.join(10)
+        if self._eof and code != 0:
+            raise RuntimeError(f"{self._what} fehlgeschlagen: "
+                               f"{b''.join(self._err).decode(errors='replace').strip()}")
+
+
+def _open_local_path(config: dict, relative_path: str):
+    return open(Path(config["path"]) / relative_path, "rb")
+
+
+def _open_s3(config: dict, relative_path: str):
+    s3 = _s3_client(config)
+    key = "/".join(filter(None, [config.get("prefix", "").strip("/"), relative_path]))
+    return s3.get_object(Bucket=config["bucket"], Key=key)["Body"]
+
+
+def _open_smb(config: dict, relative_path: str):
+    import smbclient
+
+    _smb_register_session(config)
+    remote_root = _smb_remote_root(config, "")
+    remote_path = remote_root + "\\" + relative_path.replace("/", "\\")
+    return smbclient.open_file(remote_path, mode="rb", buffering=_SMB_IO_BUFFER_SIZE)
+
+
+def _open_rclone(config: dict, relative_path: str, conf_path: Optional[str] = None):
+    conf_path = conf_path or RCLONE_CONFIG_PATH
+    return _ProcReader(["rclone", "cat", _rclone_path(config, relative_path), "--config", conf_path],
+                       "rclone cat")
+
+
+OPEN_HANDLERS = {
+    "local_path": _open_local_path,
+    "smb": _open_smb,
+    "s3": _open_s3,
+    "rclone": _open_rclone,
+}
+
+
+@contextlib.contextmanager
+def open_from_target(target_type: str, config_json: str, relative_path: str):
+    """Yields a readable file object for a single file on a target (the
+    counterpart of download_from_target without a local copy). Falls back to
+    a temporary local download for target types that can't stream."""
+    config = json.loads(config_json or "{}")
+    if rclone_backends.is_managed(target_type):
+        with rclone_backends.materialized(target_type, config) as (conf_path, rclone_config):
+            f = _open_rclone(rclone_config, relative_path, conf_path=conf_path)
+            try:
+                yield f
+            finally:
+                f.close()
+        return
+    handler = OPEN_HANDLERS.get(target_type)
+    if handler is None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "f"
+            download_from_target(target_type, config_json, relative_path, dest)
+            with open(dest, "rb") as f:
+                yield f
+        return
+    f = handler(config, relative_path)
+    try:
+        yield f
+    finally:
+        f.close()
 
 
 def _download_full_local_path(config: dict, relative_key: str, dest_dir: Path) -> None:

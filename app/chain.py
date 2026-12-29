@@ -801,15 +801,14 @@ def iter_point_files(backup_dir: Path, work_dir: Path, fetch_missing: FetchMissi
                      on_log: LogCallback = None, should_cancel: ShouldCancel = _never_cancel,
                      only_mount: Optional[dict] = None, resolver_root: Optional[Path] = None,
                      fetch_root: Optional[Path] = None) -> Iterator[tuple]:
-    """Yields (rel, path) for every file of the complete state of backup_dir
-    (any chain level) except meta.json, one file at a time, in plaintext:
-    container.json, networks.json, image.tar, volumes/*.tar.gz, binds/*.
-
-    A path is only valid until the next item is requested: files assembled
-    from the chain are written into work_dir and removed again afterwards
-    (the consumer may also move them away), so at most one of them exists at
-    a time. resolver_root: where the other chain members are (default: next
-    to backup_dir); fetch_root: see ChainResolver."""
+    """Yields (rel, source) for every file of the complete state of
+    backup_dir (any chain level) except meta.json, one file at a time, in
+    plaintext: container.json, networks.json, image.tar, volumes/*.tar.gz,
+    binds/*. source is a Path (only valid until the next item is requested)
+    or, for volume/bind archives assembled from the chain, a MountWriter -
+    nothing is written to disk for those. resolver_root: where the other
+    chain members are (default: next to backup_dir); fetch_root: see
+    ChainResolver."""
     backup_dir = Path(backup_dir)
     meta = read_meta(backup_dir)
     if not is_chain_meta(meta):
@@ -834,12 +833,22 @@ def iter_point_files(backup_dir: Path, work_dir: Path, fetch_missing: FetchMissi
     for mount in mounts:
         if on_log:
             on_log(f"Stelle Zeitpunkt für {mount['kind']} {mount['name']} aus der Kette zusammen")
-        tmp = work_dir / f".dbm-part-{os.urandom(6).hex()}"
-        try:
-            write_synthesized_archive(backup_dir, mount, tmp, resolver, should_cancel=should_cancel)
-            yield mount["archive"], tmp
-        finally:
-            tmp.unlink(missing_ok=True)
+        yield mount["archive"], MountWriter(backup_dir, mount, resolver, should_cancel)
+
+
+class MountWriter:
+    """Stands for a volume/bind archive of a chain point that does not exist
+    as a file: write_to(out) assembles it from the chain and writes it,
+    gzipped, piece by piece into out (any object with write())."""
+
+    def __init__(self, backup_dir: Path, mount: dict, resolver: "ChainResolver", should_cancel: ShouldCancel,
+                 gzip_level: int = 1):
+        self.backup_dir, self.mount, self.resolver = backup_dir, mount, resolver
+        self.should_cancel, self.gzip_level = should_cancel, gzip_level
+
+    def write_to(self, out) -> dict:
+        with gzip.GzipFile(fileobj=out, mode="wb", compresslevel=self.gzip_level, mtime=0) as gz:
+            return synthesize_mount(self.backup_dir, self.mount, gz, self.resolver, self.should_cancel)
 
 
 def materialize(backup_dir: Path, dest_dir: Path, fetch_missing: FetchMissing = None,
@@ -855,13 +864,14 @@ def materialize(backup_dir: Path, dest_dir: Path, fetch_missing: FetchMissing = 
     backup_dir = Path(backup_dir)
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    for rel, p in iter_point_files(backup_dir, dest_dir, fetch_missing, on_log, should_cancel, only_mount):
+    for rel, src in iter_point_files(backup_dir, dest_dir, fetch_missing, on_log, should_cancel, only_mount):
         target = dest_dir / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        if Path(p).parent == dest_dir and Path(p).name.startswith(".dbm-part-"):
-            os.replace(p, target)
+        if isinstance(src, MountWriter):
+            with open(target, "wb") as f:
+                src.write_to(f)
         else:
-            shutil.copy2(p, target)
+            shutil.copy2(src, target)
     plain_meta = copy.deepcopy(read_meta(backup_dir))
     plain_meta["materialized_from"] = backup_key(backup_dir)
     (dest_dir / "meta.json").write_text(json.dumps(plain_meta, indent=2))

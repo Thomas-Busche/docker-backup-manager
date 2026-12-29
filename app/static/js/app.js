@@ -165,6 +165,12 @@ function jobMetaText(job) {
       + (fmtSpeed(job.speed_bytes_per_sec) ? " · " + fmtSpeed(job.speed_bytes_per_sec) : "")
       + " · Verstrichen: " + fmtDuration(job.elapsed_seconds);
   }
+  if (job.kind === "export") {
+    // size not known in advance: show how much is through and how fast
+    return (job.bytes_done ? `${fmtBytes(job.bytes_done)} verarbeitet` : "Startet …")
+      + (fmtSpeed(job.speed_bytes_per_sec) ? " · " + fmtSpeed(job.speed_bytes_per_sec) : "")
+      + " · Verstrichen: " + fmtDuration(job.elapsed_seconds);
+  }
   return "Verstrichen: " + fmtDuration(job.elapsed_seconds)
     + (job.eta_seconds != null ? " · ETA " + fmtDuration(job.eta_seconds) : "")
     + (fmtSpeed(job.speed_bytes_per_sec) ? " · Leserate: " + fmtSpeed(job.speed_bytes_per_sec) : "")

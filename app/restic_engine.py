@@ -735,17 +735,24 @@ class RepoMissing(RuntimeError):
     """The repo folder is gone (deleted by hand on the target) - nothing to forget."""
 
 
-def dump_snapshot_to_file(
-    repo_url: str, env: dict, password: str, snapshot_id: str, dest_path: Path,
-    gzip_level: Optional[int] = None,
+class DumpCancelled(Exception):
+    pass
+
+
+def dump_snapshot(
+    repo_url: str, env: dict, password: str, snapshot_id: str, out,
+    gzip_level: Optional[int] = None, should_cancel: Optional[Callable[[], bool]] = None,
 ) -> None:
     """
-    Extrahiert data.tar aus einem Restic-Snapshot in eine lokale Datei.
-    Die Datei kann anschließend per 'tar xf' in ein Docker-Volume eingespielt werden.
-    gzip_level: direkt gzip-komprimiert schreiben (ohne unkomprimierte Zwischendatei).
+    Schreibt data.tar eines Restic-Snapshots Stück für Stück nach `out`
+    (Datei-Objekt mit write()), optional gzip-komprimiert.
+
+    should_cancel() wird laufend geprüft, auch wenn restic gerade nichts
+    liefert (z. B. langsames NAS): dann wird restic beendet, die verwaiste
+    Sperre entfernt und DumpCancelled ausgelöst. Eine Ausnahme aus out.write()
+    (z. B. Abbruch durch den Empfänger) beendet restic genauso.
     """
     import gzip
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
     proc = subprocess.Popen(
         [RESTIC_BIN, "-r", repo_url, "dump", snapshot_id, "data.tar"],
         stdout=subprocess.PIPE,
@@ -756,26 +763,66 @@ def dump_snapshot_to_file(
     err_chunks: list = []
     err_reader = threading.Thread(target=lambda: err_chunks.append(proc.stderr.read()), daemon=True)
     err_reader.start()
+    cancelled = threading.Event()
+    done = threading.Event()
+
+    def watch():
+        while not done.wait(0.5):
+            if should_cancel():
+                cancelled.set()
+                proc.kill()
+                return
+
+    if should_cancel:
+        threading.Thread(target=watch, daemon=True, name="restic-dump-cancel").start()
+    killed = False
     try:
-        with open(dest_path, "wb") as raw:
-            f = gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=gzip_level) if gzip_level else raw
-            try:
-                for chunk in iter(lambda: proc.stdout.read(1024 * 1024), b""):
-                    f.write(chunk)
-            finally:
-                if f is not raw:
-                    f.close()
+        f = gzip.GzipFile(fileobj=out, mode="wb", compresslevel=gzip_level, mtime=0) if gzip_level else out
+        try:
+            for chunk in iter(lambda: proc.stdout.read(1024 * 1024), b""):
+                if cancelled.is_set():
+                    break
+                f.write(chunk)
+        except BaseException:
+            if f is not out:
+                f.fileobj = None  # abandoned: don't let gzip write its trailer into out later
+            raise
+        if f is not out:
+            if cancelled.is_set():
+                f.fileobj = None
+            else:
+                f.close()
     except BaseException:
         proc.kill()
-        proc.wait()
+        killed = True
         raise
-    code = proc.wait()
-    err_reader.join()
+    finally:
+        done.set()
+        code = proc.wait()
+        err_reader.join(10)
+        if killed or cancelled.is_set():
+            unlock_stale(repo_url, env, password)
+    if cancelled.is_set():
+        raise DumpCancelled("Vom Nutzer abgebrochen")
     stderr = b"".join(err_chunks)
     if code != 0:
         raise RuntimeError(
             f"restic dump fehlgeschlagen: {stderr.decode(errors='replace').strip()}"
         )
+
+
+def dump_snapshot_to_file(
+    repo_url: str, env: dict, password: str, snapshot_id: str, dest_path: Path,
+    gzip_level: Optional[int] = None, should_cancel: Optional[Callable[[], bool]] = None,
+) -> None:
+    """
+    Extrahiert data.tar aus einem Restic-Snapshot in eine lokale Datei.
+    Die Datei kann anschließend per 'tar xf' in ein Docker-Volume eingespielt werden.
+    gzip_level: direkt gzip-komprimiert schreiben (ohne unkomprimierte Zwischendatei).
+    """
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(dest_path, "wb") as raw:
+        dump_snapshot(repo_url, env, password, snapshot_id, raw, gzip_level, should_cancel)
 
 
 # ---------------------------------------------------------------------------
