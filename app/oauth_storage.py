@@ -553,9 +553,9 @@ def _gdrive_upload_file(token: _AccessToken, file_path: Path, parent_id: str) ->
                 raise RuntimeError("Google Drive Upload-Sitzung abgelaufen - Sync bitte erneut starten")
 
 
-def sync_google_drive(backup_path: Path, config: dict) -> None:
+def sync_google_drive(backup_path: Path, config: dict, key_root: Optional[str] = None) -> None:
     token = _AccessToken("google", config)
-    key_root = _relative_key(backup_path)
+    key_root = key_root if key_root is not None else _relative_key(backup_path)
     base_folder_id = _gdrive_resolve_folder(token, config.get("folder_path", ""))
     folder_cache: dict[tuple, str] = {}
 
@@ -663,9 +663,9 @@ def _onedrive_upload_large(token: _AccessToken, file_path: Path, remote_path: st
         raise
 
 
-def sync_onedrive(backup_path: Path, config: dict) -> None:
+def sync_onedrive(backup_path: Path, config: dict, key_root: Optional[str] = None) -> None:
     token = _AccessToken("onedrive", config)
-    key_root = _relative_key(backup_path)
+    key_root = key_root if key_root is not None else _relative_key(backup_path)
     folder_path = config.get("folder_path", "")
 
     for file_path in sorted(Path(backup_path).rglob("*")):

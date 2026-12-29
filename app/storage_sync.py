@@ -41,7 +41,7 @@ import threading
 from pathlib import Path, PurePosixPath
 from typing import Optional
 
-from app import rclone_backends
+from app import rclone_backends, target_layout
 from app.config import BACKUPS_DIR
 
 logger = logging.getLogger("dbm.storage_sync")
@@ -136,9 +136,16 @@ def _relative_key(backup_path: Path) -> str:
         return Path(backup_path).name
 
 
-def sync_local_path(backup_path: Path, config: dict) -> None:
+def target_key(config: dict, relative_key: str) -> str:
+    """A backup's relative key -> its path on this target (old or tidy
+    layout, see app/target_layout.py). Waits while the target's folders are
+    being moved."""
+    return target_layout.to_target(config, relative_key)
+
+
+def sync_local_path(backup_path: Path, config: dict, key_root: Optional[str] = None) -> None:
     dest_root = Path(config["path"])
-    dest = dest_root / _relative_key(backup_path)
+    dest = dest_root / (key_root if key_root is not None else _relative_key(backup_path))
     dest.parent.mkdir(parents=True, exist_ok=True)
     # Merge into an existing folder instead of replacing it: for a backup whose
     # image/volumes were streamed straight to this target, the folder already
@@ -148,11 +155,11 @@ def sync_local_path(backup_path: Path, config: dict) -> None:
     shutil.copytree(backup_path, dest, dirs_exist_ok=True)
 
 
-def sync_s3(backup_path: Path, config: dict) -> None:
+def sync_s3(backup_path: Path, config: dict, key_root: Optional[str] = None) -> None:
     s3 = _s3_client(config)
     bucket = config["bucket"]
     prefix = config.get("prefix", "").strip("/")
-    key_root = _relative_key(backup_path)
+    key_root = key_root if key_root is not None else _relative_key(backup_path)
     extra_args = _s3_extra_args(config)
 
     for file_path in Path(backup_path).rglob("*"):
@@ -232,11 +239,11 @@ def list_smb_shares(config: dict) -> list[str]:
         conn.close()
 
 
-def sync_smb(backup_path: Path, config: dict) -> None:
+def sync_smb(backup_path: Path, config: dict, key_root: Optional[str] = None) -> None:
     import smbclient  # imported lazily so smbprotocol is only required if SMB targets are used
 
     _smb_register_session(config)
-    key_root = _relative_key(backup_path)
+    key_root = key_root if key_root is not None else _relative_key(backup_path)
     remote_root = _smb_remote_root(config, key_root)
     smbclient.makedirs(remote_root, exist_ok=True)
 
@@ -251,23 +258,24 @@ def sync_smb(backup_path: Path, config: dict) -> None:
             shutil.copyfileobj(src, dst, length=_SMB_IO_BUFFER_SIZE)
 
 
-def sync_rclone(backup_path: Path, config: dict, conf_path: Optional[str] = None) -> None:
+def sync_rclone(backup_path: Path, config: dict, conf_path: Optional[str] = None,
+                key_root: Optional[str] = None) -> None:
     conf_path = conf_path or RCLONE_CONFIG_PATH
-    dest = _rclone_path(config, _relative_key(backup_path))
+    dest = _rclone_path(config, key_root if key_root is not None else _relative_key(backup_path))
     cmd = ["rclone", "copy", str(backup_path), dest, "--config", conf_path, *_RCLONE_TRANSFER_FLAGS]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=TRANSFER_TIMEOUT_SECONDS)
     if proc.returncode != 0:
         raise RuntimeError(f"rclone failed: {proc.stderr.strip() or proc.stdout.strip()}")
 
 
-def sync_google_drive(backup_path: Path, config: dict) -> None:
+def sync_google_drive(backup_path: Path, config: dict, key_root: Optional[str] = None) -> None:
     from app import oauth_storage
-    oauth_storage.sync_google_drive(backup_path, config)
+    oauth_storage.sync_google_drive(backup_path, config, key_root=key_root)
 
 
-def sync_onedrive(backup_path: Path, config: dict) -> None:
+def sync_onedrive(backup_path: Path, config: dict, key_root: Optional[str] = None) -> None:
     from app import oauth_storage
-    oauth_storage.sync_onedrive(backup_path, config)
+    oauth_storage.sync_onedrive(backup_path, config, key_root=key_root)
 
 
 SYNC_HANDLERS = {
@@ -285,7 +293,7 @@ def sync_to_target(backup_path: Path, target_type: str, config_json: str) -> Non
     if not handler:
         raise ValueError(f"Unknown storage target type: {target_type}")
     config = json.loads(config_json or "{}")
-    handler(Path(backup_path), config)
+    handler(Path(backup_path), config, key_root=target_key(config, _relative_key(backup_path)))
 
 
 def _delete_local_path(config: dict, relative_key: str) -> None:
@@ -402,7 +410,7 @@ def delete_from_target(target_type: str, config_json: str, relative_key: str) ->
     if not handler:
         raise ValueError(f"Unknown storage target type: {target_type}")
     config = json.loads(config_json or "{}")
-    handler(config, relative_key)
+    handler(config, target_key(config, relative_key))
 
 
 def try_rmdir_on_target(target_type: str, config_json: str, relative_key: str) -> None:
@@ -410,6 +418,9 @@ def try_rmdir_on_target(target_type: str, config_json: str, relative_key: str) -
     Used after purge_restic_repo to clean up the now-empty container-level folder."""
     config = json.loads(config_json or "{}")
     try:
+        relative_key = target_key(config, relative_key)
+        if not relative_key:
+            return
         if target_type == "rclone":
             dest = _rclone_path(config, relative_key)
             subprocess.run(
@@ -575,6 +586,7 @@ def stream_upload_to_target(target_type: str, config_json: str, relative_path: s
             "(nicht für Google Drive und OneDrive)."
         )
     config = json.loads(config_json or "{}")
+    relative_path = target_key(config, relative_path)
     try:
         handler(config, relative_path, chunks)
     except BaseException:
@@ -655,7 +667,7 @@ def download_from_target(target_type: str, config_json: str, relative_path: str,
         raise ValueError(f"Download wird für Zieltyp '{target_type}' nicht unterstützt.")
     config = json.loads(config_json or "{}")
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    handler(config, relative_path, dest_path)
+    handler(config, target_key(config, relative_path), dest_path)
 
 
 def sync_to_all_targets(backup_path: Path, on_progress=None) -> list[dict]:
@@ -914,7 +926,8 @@ def _list_backups_local_path(config: dict) -> list[dict]:
             if rel in seen:
                 continue
             seen.add(rel)
-            parsed = _parse_backup_relative_dir(PurePosixPath(rel.as_posix()))
+            parsed = _parse_backup_relative_dir(
+                PurePosixPath(*target_layout.from_target_parts(PurePosixPath(rel.as_posix()).parts)))
             if parsed:
                 parsed["size_bytes"] = _dir_size(meta_path.parent)
                 entries.append(parsed)
@@ -933,7 +946,7 @@ def _list_backups_s3(config: dict) -> list[dict]:
     for page in paginator.paginate(Bucket=bucket, Prefix=list_prefix):
         for obj in page.get("Contents", []):
             rel = obj["Key"][len(list_prefix):] if list_prefix else obj["Key"]
-            parts = PurePosixPath(rel).parts
+            parts = target_layout.from_target_parts(PurePosixPath(rel).parts)
             if parts and parts[0] == "_landscapes" and len(parts) >= 4:
                 backup_rel = "/".join(parts[:3])
             elif len(parts) >= 2:
@@ -985,7 +998,7 @@ def _list_backups_smb(config: dict) -> list[dict]:
     has_meta: set[str] = set()
     containers_by_key: dict[str, list[str]] = {}
     for item in json.loads(proc.stdout or "[]"):
-        parts = PurePosixPath(item["Path"]).parts
+        parts = target_layout.from_target_parts(PurePosixPath(item["Path"]).parts)
         if parts and parts[0] == "_landscapes" and len(parts) >= 4:
             backup_rel = "/".join(parts[:3])
             # .json files directly inside the landscape dir (depth 4) are member-container markers
@@ -1025,7 +1038,7 @@ def _list_backups_rclone(config: dict, conf_path: Optional[str] = None) -> list[
     has_meta: set[str] = set()
     containers_by_key: dict[str, list[str]] = {}
     for item in json.loads(proc.stdout or "[]"):
-        parts = PurePosixPath(item["Path"]).parts
+        parts = target_layout.from_target_parts(PurePosixPath(item["Path"]).parts)
         if parts and parts[0] == "_landscapes" and len(parts) >= 4:
             backup_rel = "/".join(parts[:3])
             if len(parts) == 4 and parts[-1].endswith(".json") and parts[-1] not in _META_FILENAMES:
@@ -1154,7 +1167,7 @@ def download_full_backup_from_target(target_type: str, config_json: str, relativ
         raise ValueError(f"Download wird für Zieltyp '{target_type}' nicht unterstützt.")
     config = json.loads(config_json or "{}")
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
-    handler(config, relative_key, dest_dir)
+    handler(config, target_key(config, relative_key), dest_dir)
 
 
 # ---------- rclone-based targets configured in the web UI (SFTP, WebDAV, FTP,
@@ -1172,9 +1185,9 @@ def _managed(target_type: str, fn):
 
 
 def _managed_sync(target_type: str):
-    def handler(backup_path: Path, config: dict) -> None:
+    def handler(backup_path: Path, config: dict, key_root: Optional[str] = None) -> None:
         with rclone_backends.materialized(target_type, config) as (conf_path, rclone_config):
-            sync_rclone(backup_path, rclone_config, conf_path=conf_path)
+            sync_rclone(backup_path, rclone_config, conf_path=conf_path, key_root=key_root)
     return handler
 
 

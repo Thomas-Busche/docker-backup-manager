@@ -125,7 +125,26 @@ Backups sind portabel und menschenlesbar — kein proprietäres Format:
 
 Ein **Landscape-Backup** ist eine Sammlung solcher Container-Backups plus einem Verzeichnis `_landscapes/<label>/<timestamp>/` mit Metadaten als Verknüpfung. Die Mitglieds-Container-Backups sind normale Container-Backups und können unabhängig wiederhergestellt werden.
 
-Beim **direkten Volume-Streaming** (restic-Modus) landen die Volume-Daten nicht lokal, sondern in einem restic-Repository auf dem Speicherziel (`<ziel>/docker-backup/<container>/restic_repo`).
+Beim **direkten Volume-Streaming** (restic-Modus) landen die Volume-Daten nicht lokal, sondern in einem restic-Repository auf dem Speicherziel.
+
+### Ablage auf dem Speicherziel
+
+Seit v1.9.0 legt die App ihre Ordner auf einem Speicherziel aufgeräumt ab:
+
+```
+<Zielordner>/
+├── LIESMICH.txt                  erklärt die Ablage (auch für den Notfall ohne App)
+├── Container/
+│   └── <container>/
+│       ├── restic_repo/          Daten (restic: verschlüsselt, dedupliziert, inkrementell)
+│       └── <Zeitstempel>/        Beschreibung einer Version (meta.json, container.json, …)
+└── Gruppen/
+    └── <gruppe>/<Zeitstempel>/   welche Container zu einer Gruppen-Version gehören
+```
+
+Neue Speicherziele bekommen diese Ablage automatisch. Ältere Ziele haben noch die alte Ablage (ein Ordner pro Container direkt im Zielordner, Gruppen unter `_landscapes/`). Sie lassen sich unter **Einstellungen → Speicherziele → „Ablage aufräumen"** umstellen: Dabei werden nur Ordner umbenannt, keine Daten kopiert oder neu hochgeladen, und andere Ordner im Zielordner bleiben, wo sie sind. Ein Abbruch stellt alles zurück, nach einem Neustart läuft die Umstellung weiter, und neue Sicherungen warten so lange. Möglich für lokale Pfade, SMB und rclone-Ziele (inkl. SFTP, WebDAV, …). S3-Ziele behalten ihre bestehende Ablage, Google Drive und OneDrive bleiben bei der alten.
+
+restic schreibt neue Daten in Paketen von 64 MiB statt 16 MiB, also mit etwa einem Viertel der Dateien (`DBM_RESTIC_PACK_SIZE`, 4–128). Bereits gespeicherte Pakete bleiben, wie sie sind.
 
 ---
 

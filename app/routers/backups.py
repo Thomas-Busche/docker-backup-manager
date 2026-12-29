@@ -276,7 +276,15 @@ def _skip_prune_before_purge(tasks: list[dict]) -> list[dict]:
 
 def _run_remote_cleanup(task: dict) -> list[str]:
     """Führt die Remote-Bereinigung für ein vorbereitetes Task-Dict durch.
-    Kein DB-Zugriff, kein Lesen von meta.json — sicher im Hintergrund-Thread."""
+    Kein DB-Zugriff, kein Lesen von meta.json — sicher im Hintergrund-Thread.
+    Läuft als "Aktivität": eine Umstellung der Ablage (target_layout) startet
+    nicht währenddessen, und während einer Umstellung wartet sie."""
+    from app import target_layout
+    with target_layout.activity():
+        return _run_remote_cleanup_inner(task)
+
+
+def _run_remote_cleanup_inner(task: dict) -> list[str]:
     errors = []
     rec_path = Path(task["path"])
     rel_key = _relative_key(rec_path)
@@ -315,7 +323,9 @@ def _run_remote_cleanup(task: dict) -> list[str]:
                     _bg_logger.info("Vergesse %d Restic-Snapshot(s) für '%s'", len(snapshot_ids), task["name"])
                     target_config = json.loads(t["config_json"] or "{}")
                     password = restic_engine.get_password()
-                    _, env, smb_conf_path = restic_engine.repo_url_and_env(
+                    # Current location, not the stored one: the target's
+                    # folders may have been tidied up since (target_layout.py)
+                    repo_url, env, smb_conf_path = restic_engine.repo_url_and_env(
                         t["type"], target_config, task["name"]
                     )
                     try:
